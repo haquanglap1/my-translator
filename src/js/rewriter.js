@@ -26,7 +26,8 @@ const ROLLING_PAIRS = 5;        // recent (source → rewrite) pairs fed back as
 const MAX_CONSECUTIVE_ERRORS = 3;
 
 // Prompt-friendly names for the target_language codes offered in Settings.
-const LANG_NAMES = {
+// Exported for the offline session rewriter, which builds its own prompts.
+export const LANG_NAMES = {
     vi: 'Vietnamese', en: 'English', ja: 'Japanese', ko: 'Korean',
     zh: 'Chinese', fr: 'French', de: 'German', es: 'Spanish',
     th: 'Thai', id: 'Indonesian', pt: 'Portuguese', ru: 'Russian',

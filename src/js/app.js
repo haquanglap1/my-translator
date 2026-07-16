@@ -17,6 +17,7 @@ import { audioPlayer, readAudioPlayer } from './audio-player.js';
 import { Reader } from './reader.js';
 import { updater } from './updater.js';
 import { rewriter } from './rewriter.js';
+import { sessionRewriter } from './session-rewriter.js';
 import { sessionStore } from './session-store.js';
 import { QWEN_LANGS } from './qwen-langs.js';
 import {
@@ -252,6 +253,9 @@ class App {
         document.getElementById('btn-session-export-txt')?.addEventListener('click', () => this._exportCurrentSession('txt'));
         document.getElementById('btn-session-export-srt-ai')?.addEventListener('click', () => this._exportCurrentSession('srt', 'rewrite'));
         document.getElementById('btn-session-export-txt-ai')?.addEventListener('click', () => this._exportCurrentSession('txt', 'rewrite'));
+
+        // Offline full-session AI re-translation (click again while running = cancel)
+        document.getElementById('btn-session-rewrite')?.addEventListener('click', () => this._rewriteViewedSession());
 
         // Close button (overlay) — flows through the onCloseRequested hook,
         // which flushes the session before the app exits.
@@ -3455,15 +3459,19 @@ class App {
                 const result = await invoke('read_session', { id });
                 if (content) content.textContent = result.md;
                 if (title) title.textContent = result.json.title || id;
+                this._currentViewedSession.targetLang = result.json.target_lang || '';
                 // AI-variant export buttons only make sense when at least one
-                // segment actually carries a rewrite.
-                const hasRewrite = (result.json.chunks || []).some(
-                    c => (c.segments || []).some(s => s.rw)
-                );
+                // segment actually carries a rewrite; the full-session rewrite
+                // button needs source text to send.
+                const chunks = result.json.chunks || [];
+                const hasRewrite = chunks.some(c => (c.segments || []).some(s => s.rw));
+                const hasSource = chunks.some(c => (c.segments || []).some(s => s.src));
                 document.getElementById('btn-session-export-srt-ai')
                     ?.style.setProperty('display', hasRewrite ? '' : 'none');
                 document.getElementById('btn-session-export-txt-ai')
                     ?.style.setProperty('display', hasRewrite ? '' : 'none');
+                document.getElementById('btn-session-rewrite')
+                    ?.style.setProperty('display', hasSource ? '' : 'none');
             }
         } catch (err) {
             if (content) content.textContent = `Error loading session: ${err}`;
@@ -3477,6 +3485,69 @@ class App {
         if (h > 0) return `${h}h ${m}m`;
         if (m > 0) return `${m}m`;
         return `${sec}s`;
+    }
+
+    /**
+     * Full-session AI re-translation (VideoCaptioner-style): context brief →
+     * parallel batches over the SOURCE text → rw saved back into the session.
+     * Clicking the button again while running cancels (partial work is kept).
+     */
+    async _rewriteViewedSession() {
+        const cur = this._currentViewedSession;
+        if (!cur || cur.isLegacy) return;
+        if (sessionRewriter.busy) {
+            sessionRewriter.cancel();
+            return;
+        }
+        // The live session is persisted by the singleton store — a second
+        // writer on the same file pair would race it.
+        if (this.isRunning && sessionStore.id === cur.id) {
+            this._showToast('Phiên này đang ghi — dừng session trước khi dịch lại', 'error');
+            return;
+        }
+        const settings = settingsManager.get();
+        const apiKey = this._rewriteApiKey(settings);
+        if (!apiKey) {
+            this._showToast('Thêm API key cho Rewrite trong Cài đặt', 'error');
+            this._showView('settings');
+            return;
+        }
+
+        const btn = document.getElementById('btn-session-rewrite');
+        const origLabel = btn?.textContent;
+        try {
+            const res = await sessionRewriter.rewriteSession(cur.id, {
+                baseUrl: settings.rewrite_base_url,
+                apiKey,
+                model: settings.rewrite_model,
+                targetLanguage: cur.targetLang || settings.target_language,
+                terms: settings.custom_context?.translation_terms || [],
+                generalContext: settings.custom_context?.general || [],
+                promptExtra: settings.rewrite_prompt,
+                reflection: settings.rewrite_reflection,
+                concurrency: settings.rewrite_concurrency,
+            }, (done, total, stage) => {
+                if (!btn) return;
+                btn.textContent = stage === 'context'
+                    ? '⏳ Đang phân tích ngữ cảnh…'
+                    : `⏳ ${done}/${total} — bấm để hủy`;
+            });
+            if (res.total === 0) {
+                this._showToast('Phiên này không có bản gốc để dịch lại', 'error');
+            } else if (res.cancelled) {
+                this._showToast(`Đã hủy — giữ lại ${res.ok}/${res.total} câu đã dịch`, 'success');
+            } else if (res.failed > 0) {
+                this._showToast(`Dịch xong ${res.ok}/${res.total} câu (${res.failed} câu lỗi, giữ bản Soniox)`, 'success');
+            } else {
+                this._showToast(`✨ Dịch lại xong ${res.ok}/${res.total} câu`, 'success');
+            }
+            // Reload the viewer: refreshed .md + ✨ export buttons appear.
+            await this._openSession(cur.id);
+        } catch (err) {
+            this._showToast(`Dịch lại thất bại: ${err}`, 'error');
+        } finally {
+            if (btn && origLabel) btn.textContent = origLabel;
+        }
     }
 
     async _exportCurrentSession(format, variant = null) {
