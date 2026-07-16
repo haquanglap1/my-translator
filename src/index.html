@@ -136,6 +136,14 @@
           <span class="tts-label">TTS</span>
         </button>
 
+        <button id="btn-rewrite" class="tts-action-btn" title="Rewrite — dịch lại bằng AI (⌘R)">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+            <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z" />
+            <path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z" />
+          </svg>
+          <span class="tts-label">AI</span>
+        </button>
+
         <div class="more-menu-wrap">
           <button id="btn-more" class="icon-btn" title="Thêm">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
@@ -407,6 +415,42 @@
             </button>
           </div>
           <p class="hint">Get DashScope key at <a href="#" id="link-qwen">bailian.console.alibabacloud.com</a> · free preview</p>
+        </div>
+
+        <div class="settings-section" id="section-rewrite">
+          <span class="field-label">✨ Rewrite — dịch lại bằng AI (nút AI trên thanh công cụ)</span>
+          <p class="hint">Gửi bản gốc Soniox tới một LLM bất kỳ (endpoint tương thích OpenAI) để dịch lại — hiển thị song song 2 cột.</p>
+          <div style="margin-bottom: 8px;">
+            <span class="field-label">Provider</span>
+            <select id="select-rewrite-provider">
+              <option value="openai">OpenAI</option>
+              <option value="custom">Custom (OpenAI-compatible)</option>
+            </select>
+          </div>
+          <div style="margin-bottom: 8px;">
+            <span class="field-label">Base URL</span>
+            <input type="text" id="input-rewrite-base-url" placeholder="https://api.openai.com/v1" autocomplete="off" />
+          </div>
+          <div style="margin-bottom: 8px;">
+            <span class="field-label">API Key <span id="key-status-rewrite" class="key-status"></span></span>
+            <div class="input-group">
+              <input type="password" id="input-rewrite-key" placeholder="sk-... (trống = dùng OpenAI key ở trên)" autocomplete="off" />
+              <button id="btn-toggle-rewrite-key" class="icon-btn small" title="Show/Hide">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" />
+                </svg>
+              </button>
+              <button id="btn-test-rewrite" class="btn-secondary small" title="Test connection">Test</button>
+            </div>
+          </div>
+          <div style="margin-bottom: 8px;">
+            <span class="field-label">Model</span>
+            <input type="text" id="input-rewrite-model" placeholder="gpt-4o-mini" autocomplete="off" />
+          </div>
+          <div>
+            <span class="field-label">Prompt bổ sung (tuỳ chọn)</span>
+            <textarea id="input-rewrite-prompt" rows="2" placeholder="Ví dụ: dịch theo văn phong trang trọng, giữ nguyên thuật ngữ golf..."></textarea>
+          </div>
         </div>
 
         <div class="settings-section" id="section-languages">

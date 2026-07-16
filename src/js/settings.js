@@ -43,6 +43,12 @@ const DEFAULT_SETTINGS = {
   local_tts_voice: 'vi_VN-vais1000-medium',
   local_tts_speed: 1.0,
   local_tts_models_dir: '',
+  // Rewrite (LLM re-translation of the Soniox source transcript)
+  rewrite_provider: 'openai',
+  rewrite_base_url: 'https://api.openai.com/v1',
+  rewrite_api_key: '',
+  rewrite_model: 'gpt-4o-mini',
+  rewrite_prompt: '',
 };
 
 class SettingsManager {

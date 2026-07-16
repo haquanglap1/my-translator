@@ -35,6 +35,10 @@ export class TranscriptUI {
         this.currentSpeaker = null; // Track current speaker to detect changes
         this.currentLanguage = null; // Track current language to detect changes
         this.lastConfidence = null; // Last confidence score from Soniox
+        // Rewrite (LLM re-translation) column state. Monotonic id — Date.now()
+        // can collide for back-to-back finals.
+        this._segIdCounter = 0;
+        this.rewriteMode = false;
     }
 
     get provider() {
@@ -45,11 +49,7 @@ export class TranscriptUI {
         this._provider = value;
         // Qwen Live Flash has no source channel — strip the dual-view CSS class
         // so the overlay reverts to single-column layout even if viewMode='dual'.
-        const overlay = document.getElementById('overlay-view');
-        if (overlay) {
-            const wantsDual = this.viewMode === 'dual' && value !== 'qwen';
-            overlay.classList.toggle('dual-view', wantsDual);
-        }
+        this._updateOverlayClass();
     }
 
     /**
@@ -67,11 +67,7 @@ export class TranscriptUI {
         }
         if (viewMode !== undefined) {
             this.viewMode = viewMode;
-            const overlay = document.getElementById('overlay-view');
-            if (overlay) {
-                const wantsDual = viewMode === 'dual' && this._provider !== 'qwen';
-                overlay.classList.toggle('dual-view', wantsDual);
-            }
+            this._updateOverlayClass();
             this._render();
         }
     }
@@ -82,6 +78,7 @@ export class TranscriptUI {
     addOriginal(text, speaker, language) {
         this._removeListening();
         const seg = {
+            id: ++this._segIdCounter,
             original: text,
             translation: null,
             status: 'original',
@@ -89,10 +86,13 @@ export class TranscriptUI {
             language: language || null,
             confidence: this.lastConfidence,
             createdAt: Date.now(),
+            rewrite: null,
+            rewriteStatus: this.rewriteMode ? 'pending' : null,
         };
         this.segments.push(seg);
         // Also push a separate copy to sessionLog (never trimmed)
         this.sessionLog.push({
+            id: seg.id,
             original: text,
             translation: null,
             status: 'original',
@@ -100,11 +100,60 @@ export class TranscriptUI {
             language: language || null,
             confidence: this.lastConfidence,
             createdAt: seg.createdAt,
+            rewrite: null,
+            rewriteStatus: seg.rewriteStatus,
         });
         if (speaker) this.currentSpeaker = speaker;
         if (language) this.currentLanguage = language;
         this._cleanupStaleOriginals();
         this._render();
+        return seg.id;
+    }
+
+    /**
+     * Attach the LLM re-translation to its segment (matched by id — results can
+     * arrive out of order). Segments already trimmed off-screen only update
+     * sessionLog.
+     */
+    addRewrite(segmentId, text) {
+        const seg = this.segments.find(s => s.id === segmentId);
+        if (seg) {
+            seg.rewrite = text;
+            seg.rewriteStatus = 'done';
+        }
+        const logSeg = this.sessionLog.find(s => s.id === segmentId);
+        if (logSeg) {
+            logSeg.rewrite = text;
+            logSeg.rewriteStatus = 'done';
+        }
+        if (seg) this._render();
+    }
+
+    markRewriteError(segmentId) {
+        const seg = this.segments.find(s => s.id === segmentId);
+        if (seg) seg.rewriteStatus = 'error';
+        const logSeg = this.sessionLog.find(s => s.id === segmentId);
+        if (logSeg) logSeg.rewriteStatus = 'error';
+        if (seg) this._render();
+    }
+
+    /**
+     * Toggle the rewrite view: two aligned columns — left Soniox translation,
+     * right LLM re-translation. Overrides single/dual while on.
+     */
+    setRewriteMode(on) {
+        this.rewriteMode = !!on;
+        this._updateOverlayClass();
+        this._render();
+    }
+
+    /** dual-view class drives the 2-column grid; rewrite mode reuses it. */
+    _updateOverlayClass() {
+        const overlay = document.getElementById('overlay-view');
+        if (!overlay) return;
+        const wantsDual = this.rewriteMode ||
+            (this.viewMode === 'dual' && this._provider !== 'qwen');
+        overlay.classList.toggle('dual-view', wantsDual);
     }
 
     /**
@@ -400,6 +449,12 @@ export class TranscriptUI {
         this._ensureContent();
         this._trimSegments();
 
+        // Rewrite mode overrides single/dual: left = Soniox translation,
+        // right = LLM re-translation.
+        if (this.rewriteMode) {
+            this._renderRewrite();
+            return;
+        }
         // Qwen Live Flash is translation-only (no source transcript channel),
         // so force single-panel even when the user picked dual view — otherwise
         // the source panel sits empty / shows dim provisional noise.
@@ -408,6 +463,63 @@ export class TranscriptUI {
         } else {
             this._renderSingle();
         }
+    }
+
+    /**
+     * Rewrite view: two aligned translation columns. Rows are one segment each,
+     * so trimming can never desynchronize the pair. The Soniox source ASR
+     * provisional renders dim at the bottom of the left column for liveness.
+     */
+    _renderRewrite() {
+        const oldLeft = this.contentEl.querySelector('.panel-source');
+        const oldRight = this.contentEl.querySelector('.panel-translation');
+        const leftScroll = oldLeft ? this._getScrollState(oldLeft) : { nearBottom: true, scrollTop: 0 };
+        const rightScroll = oldRight ? this._getScrollState(oldRight) : { nearBottom: true, scrollTop: 0 };
+
+        let leftHtml = '';
+        let rightHtml = '';
+        let lastSpeaker = null;
+
+        for (const seg of this.segments) {
+            let speakerHtml = '';
+            if (seg.speaker && seg.speaker !== lastSpeaker) {
+                speakerHtml = `<div class="speaker-label">Speaker ${this._esc(seg.speaker)}:</div>`;
+                lastSpeaker = seg.speaker;
+            }
+            leftHtml += speakerHtml;
+            rightHtml += speakerHtml ? '<div class="speaker-label">&nbsp;</div>' : '';
+
+            // Left: Soniox translation (or pending dots while it lags the source)
+            if (seg.status === 'translated' && seg.translation) {
+                leftHtml += `<div class="seg-text">${this._esc(seg.translation)}</div>`;
+            } else {
+                leftHtml += `<div class="seg-text pending">...</div>`;
+            }
+
+            // Right: LLM rewrite keyed to the same segment
+            if (seg.rewriteStatus === 'done' && seg.rewrite) {
+                rightHtml += `<div class="seg-text">${this._esc(seg.rewrite)}</div>`;
+            } else if (seg.rewriteStatus === 'error') {
+                rightHtml += `<div class="seg-text pending">⚠</div>`;
+            } else {
+                rightHtml += `<div class="seg-text pending">…</div>`;
+            }
+        }
+
+        if (this.provisionalText) {
+            leftHtml += `<div class="seg-text pending">${this._esc(this.provisionalText)}</div>`;
+            rightHtml += `<div class="seg-text pending">&nbsp;</div>`;
+        }
+
+        this.contentEl.innerHTML = `
+            <div class="panel-source">${leftHtml}</div>
+            <div class="panel-translation">${rightHtml}</div>
+        `;
+
+        const newLeft = this.contentEl.querySelector('.panel-source');
+        const newRight = this.contentEl.querySelector('.panel-translation');
+        if (newLeft) this._restoreScrollState(newLeft, leftScroll);
+        if (newRight) this._restoreScrollState(newRight, rightScroll);
     }
 
     _renderSingle() {
@@ -545,6 +657,11 @@ export class TranscriptUI {
             nearBottom: (el.scrollHeight - el.scrollTop - el.clientHeight) < 100,
             scrollTop: el.scrollTop
         };
+    }
+
+    /** Auto-scroll if the user was near the bottom, otherwise keep their spot. */
+    _restoreScrollState(el, state) {
+        el.scrollTop = state.nearBottom ? el.scrollHeight : state.scrollTop;
     }
 
     _smartScroll(el) {

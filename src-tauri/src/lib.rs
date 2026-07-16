@@ -134,6 +134,8 @@ pub fn run() {
             commands::openai_realtime::openai_realtime_start,
             commands::openai_realtime::openai_realtime_send_audio,
             commands::openai_realtime::openai_realtime_stop,
+            commands::llm_rewrite::llm_rewrite,
+            commands::llm_rewrite::llm_test_connection,
             commands::qwen_realtime::qwen_realtime_start,
             commands::qwen_realtime::qwen_realtime_send_audio,
             commands::qwen_realtime::qwen_realtime_stop,

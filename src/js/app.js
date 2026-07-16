@@ -16,6 +16,7 @@ import { localTTS } from './local-tts.js';
 import { audioPlayer, readAudioPlayer } from './audio-player.js';
 import { Reader } from './reader.js';
 import { updater } from './updater.js';
+import { rewriter } from './rewriter.js';
 import { sessionStore } from './session-store.js';
 import { QWEN_LANGS } from './qwen-langs.js';
 import {
@@ -50,6 +51,7 @@ class App {
         this.sessionTargetLang = 'vi';
         this.sessionMode = 'one_way';
         this.ttsEnabled = false;  // TTS runtime toggle
+        this.rewriteEnabled = false; // Rewrite (LLM re-translation) runtime toggle
         this.isPinned = true;     // Always-on-top state
         this.isCompact = false;   // Compact mode (hide control bar)
         this._closing = false;    // Guard so the exit flush runs exactly once
@@ -383,6 +385,23 @@ class App {
         document.getElementById('btn-test-soniox')?.addEventListener('click', () => this._testConnection('soniox'));
         document.getElementById('btn-test-openai')?.addEventListener('click', () => this._testConnection('openai'));
 
+        // Rewrite settings: key visibility, provider preset autofill, live test
+        document.getElementById('btn-toggle-rewrite-key')?.addEventListener('click', () => {
+            const input = document.getElementById('input-rewrite-key');
+            if (input) input.type = input.type === 'password' ? 'text' : 'password';
+        });
+        document.getElementById('select-rewrite-provider')?.addEventListener('change', (e) => {
+            // Preset autofill — only overwrite when switching TO a known preset,
+            // never wipe a custom URL the user already typed.
+            if (e.target.value === 'openai') {
+                const base = document.getElementById('input-rewrite-base-url');
+                const model = document.getElementById('input-rewrite-model');
+                if (base) base.value = 'https://api.openai.com/v1';
+                if (model && !model.value.trim()) model.value = 'gpt-4o-mini';
+            }
+        });
+        document.getElementById('btn-test-rewrite')?.addEventListener('click', () => this._testRewriteConnection());
+
         // Translation mode toggle
         document.getElementById('select-translation-mode').addEventListener('change', (e) => {
             this._updateModeUI(e.target.value);
@@ -572,13 +591,33 @@ class App {
             this._toggleTTS();
         });
 
+        // Rewrite (LLM re-translation) toggle button in overlay
+        document.getElementById('btn-rewrite')?.addEventListener('click', () => {
+            this._toggleRewrite();
+        });
+
+        // Rewrite results attach by segment id — order of arrival is irrelevant.
+        rewriter.onRewrite = (segId, text) => {
+            this.transcriptUI.addRewrite(segId, text);
+        };
+        rewriter.onRewriteError = (segId) => {
+            this.transcriptUI.markRewriteError(segId);
+        };
+        rewriter.onFatal = (msg) => {
+            this._setRewriteEnabled(false);
+            this._showToast(`Rewrite tắt sau 3 lỗi liên tiếp: ${msg}`, 'error');
+        };
+
         // Wire Soniox callbacks. Soniox emits original + translation as
         // separate finals; we FIFO-pair them into the session store so each
         // saved segment has both source and target text.
         this._sonioxOriginalQueue = [];
         sonioxClient.onOriginal = (text, speaker, language) => {
-            this.transcriptUI.addOriginal(text, speaker, language);
+            const segId = this.transcriptUI.addOriginal(text, speaker, language);
             this._sonioxOriginalQueue.push(text);
+            if (this.rewriteEnabled) {
+                rewriter.push(segId, text);
+            }
         };
 
         sonioxClient.onTranslation = (text) => {
@@ -697,6 +736,13 @@ class App {
                 this._toggleTTS();
             }
 
+            // Cmd/Ctrl + R: Toggle Rewrite (preventDefault also blocks the
+            // WebView2 page-reload accelerator)
+            if ((e.metaKey || e.ctrlKey) && e.key === 'r') {
+                e.preventDefault();
+                this._toggleRewrite();
+            }
+
             // Cmd/Ctrl + M: Minimize
             if ((e.metaKey || e.ctrlKey) && e.key === 'm') {
                 e.preventDefault();
@@ -800,6 +846,18 @@ class App {
         const translationType = s.translation_type || 'one_way';
         document.getElementById('select-translation-type').value = translationType;
         this._updateTranslationTypeUI(translationType);
+
+        // Rewrite (LLM re-translation)
+        const rwProvider = document.getElementById('select-rewrite-provider');
+        if (rwProvider) rwProvider.value = s.rewrite_provider || 'openai';
+        const rwBase = document.getElementById('input-rewrite-base-url');
+        if (rwBase) rwBase.value = s.rewrite_base_url || 'https://api.openai.com/v1';
+        const rwKey = document.getElementById('input-rewrite-key');
+        if (rwKey) rwKey.value = s.rewrite_api_key || '';
+        const rwModel = document.getElementById('input-rewrite-model');
+        if (rwModel) rwModel.value = s.rewrite_model || 'gpt-4o-mini';
+        const rwPrompt = document.getElementById('input-rewrite-prompt');
+        if (rwPrompt) rwPrompt.value = s.rewrite_prompt || '';
 
         // Two-way language selects
         document.getElementById('select-lang-a').value = s.language_a || 'ja';
@@ -975,6 +1033,13 @@ class App {
                 translation_terms: translationTerms,
             };
         }
+
+        // Rewrite (LLM re-translation)
+        settings.rewrite_provider = document.getElementById('select-rewrite-provider')?.value || 'openai';
+        settings.rewrite_base_url = document.getElementById('input-rewrite-base-url')?.value.trim() || 'https://api.openai.com/v1';
+        settings.rewrite_api_key = document.getElementById('input-rewrite-key')?.value.trim() || '';
+        settings.rewrite_model = document.getElementById('input-rewrite-model')?.value.trim() || 'gpt-4o-mini';
+        settings.rewrite_prompt = document.getElementById('input-rewrite-prompt')?.value.trim() || '';
 
         // TTS settings
         settings.tts_provider = document.getElementById('select-tts-provider')?.value || 'edge';
@@ -1535,6 +1600,65 @@ class App {
         if (this.ttsEnabled && text?.trim()) {
             this._getActiveTTS().speak(text);
         }
+    }
+
+    // ─── Rewrite (LLM re-translation) ─────────────────────
+
+    _toggleRewrite() {
+        if (this.rewriteEnabled) {
+            this._setRewriteEnabled(false);
+            this._showToast('Rewrite OFF', 'success');
+            return;
+        }
+
+        const settings = settingsManager.get();
+        // Phase 1: only the Soniox engine exposes the source-transcript stream
+        // the rewriter consumes (other engines pair source/target differently).
+        if ((settings.translation_mode || 'soniox') !== 'soniox') {
+            this._showToast('Rewrite hiện chỉ hỗ trợ engine Soniox', 'error');
+            return;
+        }
+        const apiKey = this._rewriteApiKey(settings);
+        if (!apiKey) {
+            this._showToast('Thêm API key cho Rewrite trong Cài đặt', 'error');
+            this._showView('settings');
+            return;
+        }
+
+        rewriter.configure({
+            baseUrl: settings.rewrite_base_url,
+            apiKey,
+            model: settings.rewrite_model,
+            targetLanguage: settings.target_language,
+            terms: settings.custom_context?.translation_terms || [],
+            generalContext: settings.custom_context?.general || [],
+            promptExtra: settings.rewrite_prompt,
+        });
+        this._setRewriteEnabled(true);
+        this._showToast(`Rewrite ON ✨ (${settings.rewrite_model})`, 'success');
+    }
+
+    /**
+     * Effective key for the rewrite endpoint: the dedicated key, or the main
+     * OpenAI key as a fallback when the endpoint is the OpenAI default.
+     */
+    _rewriteApiKey(settings) {
+        if (settings.rewrite_api_key) return settings.rewrite_api_key;
+        const base = (settings.rewrite_base_url || '').trim();
+        if (base.startsWith('https://api.openai.com')) return settings.openai_api_key;
+        return '';
+    }
+
+    _setRewriteEnabled(on) {
+        this.rewriteEnabled = on;
+        if (on) {
+            rewriter.enable();
+        } else {
+            rewriter.disable(); // drops queue + in-flight results
+        }
+        this.transcriptUI.setRewriteMode(on);
+        const btn = document.getElementById('btn-rewrite');
+        btn?.classList.toggle('active', on);
     }
 
     // ─── Read Mode (in-overlay TTS reader) ─────────────────
@@ -2155,6 +2279,43 @@ class App {
         } catch (e) {
             statusEl.className = 'key-status bad';
             statusEl.textContent = '✗ ' + (e?.message || 'failed');
+        } finally {
+            btn.disabled = false;
+        }
+    }
+
+    // Rewrite: one real chat round-trip through the Rust command — validates
+    // base URL, key, and model name in a single call (works for any
+    // OpenAI-compatible endpoint, no CORS involved).
+    async _testRewriteConnection() {
+        const statusEl = document.getElementById('key-status-rewrite');
+        const btn = document.getElementById('btn-test-rewrite');
+        if (!statusEl || !btn) return;
+
+        const baseUrl = document.getElementById('input-rewrite-base-url')?.value.trim() || '';
+        const model = document.getElementById('input-rewrite-model')?.value.trim() || '';
+        // Same fallback the toggle uses: empty dedicated key + OpenAI base → main OpenAI key
+        let apiKey = document.getElementById('input-rewrite-key')?.value.trim() || '';
+        if (!apiKey && baseUrl.startsWith('https://api.openai.com')) {
+            apiKey = document.getElementById('input-openai-key')?.value.trim() || '';
+        }
+        if (!baseUrl || !model) {
+            statusEl.className = 'key-status bad';
+            statusEl.textContent = '✗ thiếu Base URL / Model';
+            return;
+        }
+
+        btn.disabled = true;
+        statusEl.className = 'key-status checking';
+        statusEl.textContent = '… testing';
+        try {
+            await invoke('llm_test_connection', { baseUrl, apiKey, model });
+            statusEl.className = 'key-status ok';
+            statusEl.textContent = '✓ connected';
+        } catch (e) {
+            statusEl.className = 'key-status bad';
+            const msg = String(e);
+            statusEl.textContent = '✗ ' + (msg.length > 60 ? msg.slice(0, 60) + '…' : msg);
         } finally {
             btn.disabled = false;
         }

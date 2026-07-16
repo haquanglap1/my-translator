@@ -102,6 +102,32 @@ pub struct Settings {
     /// Default false — speaker → mic feedback loop on shared devices.
     #[serde(default)]
     pub openai_audio_output: bool,
+    /// Rewrite (LLM re-translation): provider preset id, "openai" | "custom" (more later)
+    #[serde(default = "default_rewrite_provider")]
+    pub rewrite_provider: String,
+    /// Rewrite: OpenAI-compatible base URL incl. path (e.g. https://api.openai.com/v1)
+    #[serde(default = "default_rewrite_base_url")]
+    pub rewrite_base_url: String,
+    /// Rewrite: API key for the configured endpoint (empty = fall back to openai_api_key
+    /// when the base URL is the OpenAI default)
+    #[serde(default)]
+    pub rewrite_api_key: String,
+    /// Rewrite: model name passed to chat/completions
+    #[serde(default = "default_rewrite_model")]
+    pub rewrite_model: String,
+    /// Rewrite: extra instructions appended to the system prompt
+    #[serde(default)]
+    pub rewrite_prompt: String,
+}
+
+fn default_rewrite_provider() -> String {
+    "openai".to_string()
+}
+fn default_rewrite_base_url() -> String {
+    "https://api.openai.com/v1".to_string()
+}
+fn default_rewrite_model() -> String {
+    "gpt-4o-mini".to_string()
 }
 
 impl Default for Settings {
@@ -142,6 +168,11 @@ impl Default for Settings {
             local_tts_speed: 1.0,
             local_tts_models_dir: String::new(),
             openai_audio_output: false,
+            rewrite_provider: default_rewrite_provider(),
+            rewrite_base_url: default_rewrite_base_url(),
+            rewrite_api_key: String::new(),
+            rewrite_model: default_rewrite_model(),
+            rewrite_prompt: String::new(),
         }
     }
 }

@@ -1,0 +1,166 @@
+/// LLM Rewrite — translate Soniox source transcripts through any OpenAI-compatible
+/// chat-completions endpoint (OpenAI, DeepSeek, Gemini, Ollama, LM Studio, custom...).
+///
+/// The HTTP call lives in Rust rather than the webview for two reasons:
+/// - CSP: `connect-src` is a fixed host allowlist; "any provider" means arbitrary
+///   user-configured hosts, which would force the wildcard back open.
+/// - CORS: most OpenAI-compatible endpoints don't send CORS headers, so a webview
+///   fetch would be blocked; reqwest is not subject to CORS.
+use std::sync::OnceLock;
+use std::time::Duration;
+
+/// Dedicated client: LLM completions are slower than the TTS calls served by
+/// `http_client::shared()` (10s) — local Ollama models especially. 30s cap so a
+/// hung request still can't wedge the frontend queue for long.
+static LLM_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn client() -> &'static reqwest::Client {
+    LLM_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("failed to build LLM reqwest client")
+    })
+}
+
+/// Join `{base_url}/chat/completions`, tolerating a trailing slash. The frontend
+/// sends the full base including any provider-specific path (`/v1`, Gemini's
+/// `/v1beta/openai/`, ...) — nothing is appended beyond the endpoint segment.
+fn completions_url(base_url: &str) -> Result<String, String> {
+    let base = base_url.trim().trim_end_matches('/');
+    if !base.starts_with("http://") && !base.starts_with("https://") {
+        return Err("Base URL must start with http:// or https://".into());
+    }
+    Ok(format!("{base}/chat/completions"))
+}
+
+/// Map an HTTP status + body to a message the settings UI can show as-is.
+fn friendly_status_error(status: u16, body: &str) -> String {
+    // Providers put the useful reason in {"error":{"message":...}} — surface it.
+    let detail = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/error/message")
+                .or(v.pointer("/message"))
+                .and_then(|m| m.as_str().map(String::from))
+        })
+        .unwrap_or_default();
+    let hint = match status {
+        401 | 403 => "invalid API key?",
+        404 => "wrong base URL or model name?",
+        429 => "rate limited / out of quota",
+        500..=599 => "provider-side error",
+        _ => "",
+    };
+    let mut msg = format!("HTTP {status}");
+    if !hint.is_empty() {
+        msg = format!("{msg} ({hint})");
+    }
+    if !detail.is_empty() {
+        // Cap so a huge provider payload can't flood a toast.
+        let detail: String = detail.chars().take(200).collect();
+        msg = format!("{msg}: {detail}");
+    }
+    msg
+}
+
+async fn chat_completion(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    messages: serde_json::Value,
+    temperature: f64,
+) -> Result<String, String> {
+    let url = completions_url(base_url)?;
+    let body = serde_json::json!({
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+    })
+    .to_string();
+
+    let api_key = api_key.trim();
+    // Never let the key surface in errors/logs, wherever it came from.
+    let redact = |s: &str| {
+        if api_key.is_empty() {
+            s.to_string()
+        } else {
+            s.replace(api_key, "***")
+        }
+    };
+
+    let send = || {
+        client()
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}"))
+            .body(body.clone())
+            .send()
+    };
+
+    let mut resp = send()
+        .await
+        .map_err(|e| format!("LLM request failed: {}", redact(&e.to_string())))?;
+
+    // One bounded retry on 429 — realtime can't afford long exponential backoff.
+    if resp.status().as_u16() == 429 {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        resp = send()
+            .await
+            .map_err(|e| format!("LLM retry failed: {}", redact(&e.to_string())))?;
+    }
+
+    let status = resp.status().as_u16();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("LLM read failed: {}", redact(&e.to_string())))?;
+
+    if !(200..300).contains(&status) {
+        return Err(redact(&friendly_status_error(status, &text)));
+    }
+
+    let parsed: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|_| "LLM returned non-JSON response (wrong base URL?)".to_string())?;
+    parsed
+        .pointer("/choices/0/message/content")
+        .and_then(|c| c.as_str())
+        .map(String::from)
+        .ok_or_else(|| "LLM response has no choices[0].message.content".to_string())
+}
+
+/// Translate/rewrite one user payload. Returns the raw assistant message content;
+/// the frontend owns prompt construction and JSON parsing of the result.
+#[tauri::command]
+pub async fn llm_rewrite(
+    base_url: String,
+    api_key: String,
+    model: String,
+    system_prompt: String,
+    user_content: String,
+) -> Result<String, String> {
+    if user_content.trim().is_empty() {
+        return Err("Empty content".into());
+    }
+    let messages = serde_json::json!([
+        { "role": "system", "content": system_prompt },
+        { "role": "user", "content": user_content },
+    ]);
+    // Low temperature: translation wants stability, and unlike batch tools there
+    // is no reflection pass to smooth variance out.
+    chat_completion(&base_url, &api_key, &model, messages, 0.3).await
+}
+
+/// Settings "Test" button: one minimal round-trip that validates base URL, key,
+/// and model name in a single call. Ok(reply) proves the full path works.
+#[tauri::command]
+pub async fn llm_test_connection(
+    base_url: String,
+    api_key: String,
+    model: String,
+) -> Result<String, String> {
+    let messages = serde_json::json!([
+        { "role": "user", "content": "Reply with exactly: OK" },
+    ]);
+    chat_completion(&base_url, &api_key, &model, messages, 0.0).await
+}
