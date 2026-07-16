@@ -122,6 +122,13 @@ pub struct Settings {
     /// Higher quality, slower and pricier; off by default for realtime.
     #[serde(default)]
     pub rewrite_reflection: bool,
+    /// Rewrite: max segments bundled into one LLM request (VideoCaptioner's
+    /// batch_size, clamped smaller for realtime).
+    #[serde(default = "default_rewrite_batch_size")]
+    pub rewrite_batch_size: u32,
+    /// Rewrite: concurrent LLM requests (VideoCaptioner's thread_num).
+    #[serde(default = "default_rewrite_concurrency")]
+    pub rewrite_concurrency: u32,
     /// Rewrite: per-provider saved config, so switching presets in Settings
     /// never loses an already-entered key/model. Keyed by provider id
     /// ("openai" | "deepseek" | "gemini" | "siliconcloud" | "ollama" |
@@ -148,6 +155,12 @@ fn default_rewrite_base_url() -> String {
 }
 fn default_rewrite_model() -> String {
     "gpt-4o-mini".to_string()
+}
+fn default_rewrite_batch_size() -> u32 {
+    5
+}
+fn default_rewrite_concurrency() -> u32 {
+    3
 }
 
 impl Default for Settings {
@@ -194,6 +207,8 @@ impl Default for Settings {
             rewrite_model: default_rewrite_model(),
             rewrite_prompt: String::new(),
             rewrite_reflection: false,
+            rewrite_batch_size: default_rewrite_batch_size(),
+            rewrite_concurrency: default_rewrite_concurrency(),
             rewrite_configs: Default::default(),
         }
     }

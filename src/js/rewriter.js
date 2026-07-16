@@ -15,10 +15,13 @@
 
 const { invoke } = window.__TAURI__.core;
 
-const FLUSH_MAX_ITEMS = 3;      // send at most this many segments per request
-const FLUSH_DELAY_MS = 800;     // ...or after this long since the first buffered one
-const MAX_INFLIGHT = 2;         // concurrent LLM requests
-const MAX_QUEUED_SEGMENTS = 20; // waiting-room cap (drop-oldest beyond this)
+// Batch size and concurrency are user-configurable (Settings → Rewrite,
+// VideoCaptioner's batch_size/thread_num) — these are the fallbacks/limits.
+const DEFAULT_BATCH_SIZE = 5;   // segments bundled per request
+const MAX_BATCH_SIZE = 10;
+const DEFAULT_CONCURRENCY = 3;  // concurrent LLM requests
+const MAX_CONCURRENCY = 8;
+const FLUSH_DELAY_MS = 800;     // dispatch a short batch after this long anyway
 const ROLLING_PAIRS = 5;        // recent (source → rewrite) pairs fed back as context
 const MAX_CONSECUTIVE_ERRORS = 3;
 
@@ -58,7 +61,11 @@ export class Rewriter {
      * `reflection` switches to the 3-stage translate→critique→refine prompt.
      */
     configure({ baseUrl, apiKey, model, targetLanguage, terms, generalContext, promptExtra,
-                reflection, translationType, languageA, languageB }) {
+                reflection, translationType, languageA, languageB, batchSize, concurrency }) {
+        const clamp = (v, lo, hi, dflt) => {
+            const n = parseInt(v, 10);
+            return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : dflt;
+        };
         this._cfg = {
             baseUrl: (baseUrl || '').trim(),
             apiKey: (apiKey || '').trim(),
@@ -71,6 +78,8 @@ export class Rewriter {
             translationType: translationType || 'one_way',
             languageA: languageA || '',
             languageB: languageB || '',
+            batchSize: clamp(batchSize, 1, MAX_BATCH_SIZE, DEFAULT_BATCH_SIZE),
+            concurrency: clamp(concurrency, 1, MAX_CONCURRENCY, DEFAULT_CONCURRENCY),
         };
     }
 
@@ -101,8 +110,13 @@ export class Rewriter {
         if (!this.enabled || !this.isConfigured || !text?.trim()) return;
 
         this._buffer.push({ id: segmentId, text: text.trim() });
-        if (this._buffer.length >= FLUSH_MAX_ITEMS) {
+        if (this._buffer.length >= this._cfg.batchSize) {
             this._flush();
+        } else if (this._inflight === 0 && this._waitingBatches.length === 0 && this._buffer.length === 1) {
+            // Idle pipeline: don't sit on a lone sentence for the full delay —
+            // a short debounce only gathers what's said in the same breath.
+            clearTimeout(this._flushTimer);
+            this._flushTimer = setTimeout(() => this._flush(), 250);
         } else if (!this._flushTimer) {
             this._flushTimer = setTimeout(() => this._flush(), FLUSH_DELAY_MS);
         }
@@ -117,12 +131,14 @@ export class Rewriter {
         const batch = this._buffer;
         this._buffer = [];
 
-        if (this._inflight >= MAX_INFLIGHT) {
+        if (this._inflight >= this._cfg.concurrency) {
             this._waitingBatches.push(batch);
             // Cap the waiting room: drop oldest segments beyond the limit so a
             // slow provider can't grow an unbounded backlog of stale lines.
+            // Scales with throughput settings (~3 full rounds of work).
+            const cap = Math.max(20, this._cfg.batchSize * this._cfg.concurrency * 3);
             let total = this._waitingBatches.reduce((n, b) => n + b.length, 0);
-            while (total > MAX_QUEUED_SEGMENTS && this._waitingBatches.length > 1) {
+            while (total > cap && this._waitingBatches.length > 1) {
                 const dropped = this._waitingBatches.shift();
                 total -= dropped.length;
                 dropped.forEach(s => this.onRewriteError?.(s.id));
@@ -134,7 +150,7 @@ export class Rewriter {
     }
 
     _next() {
-        if (this._waitingBatches.length > 0 && this._inflight < MAX_INFLIGHT) {
+        if (this._waitingBatches.length > 0 && this._inflight < this._cfg.concurrency) {
             this._run(this._waitingBatches.shift());
         }
     }

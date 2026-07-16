@@ -50,6 +50,8 @@ const DEFAULT_SETTINGS = {
   rewrite_model: 'gpt-4o-mini',
   rewrite_prompt: '',
   rewrite_reflection: false,
+  rewrite_batch_size: 5,
+  rewrite_concurrency: 3,
   rewrite_configs: {},
 };
 

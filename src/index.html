@@ -456,6 +456,17 @@
             <datalist id="rewrite-model-list"></datalist>
             <p class="hint">Bấm Test để tự tải danh sách model của endpoint.</p>
           </div>
+          <div class="field-row" style="margin-bottom: 8px;">
+            <div class="field">
+              <span class="field-label">Số câu / lần gửi (batch): <span id="rewrite-batch-value">5</span></span>
+              <input type="range" id="range-rewrite-batch" min="1" max="10" step="1" value="5" />
+            </div>
+            <div class="field">
+              <span class="field-label">Số luồng song song: <span id="rewrite-concurrency-value">3</span></span>
+              <input type="range" id="range-rewrite-concurrency" min="1" max="8" step="1" value="3" />
+            </div>
+          </div>
+          <p class="hint">Batch to hơn = ít request, rẻ hơn nhưng câu đầu chờ lâu hơn. Nhiều luồng = dịch song song khi nói nhanh (giống VideoCaptioner). Đổi giá trị xong tắt/bật lại nút AI để áp dụng.</p>
           <div style="margin-bottom: 8px;">
             <label class="hint" style="display:flex;align-items:center;gap:6px;cursor:pointer;">
               <input type="checkbox" id="check-rewrite-reflection" />

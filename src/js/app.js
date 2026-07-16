@@ -409,6 +409,14 @@ class App {
             this._onRewriteProviderChange(e.target.value);
         });
         document.getElementById('btn-test-rewrite')?.addEventListener('click', () => this._testRewriteConnection());
+        document.getElementById('range-rewrite-batch')?.addEventListener('input', (e) => {
+            const el = document.getElementById('rewrite-batch-value');
+            if (el) el.textContent = e.target.value;
+        });
+        document.getElementById('range-rewrite-concurrency')?.addEventListener('input', (e) => {
+            const el = document.getElementById('rewrite-concurrency-value');
+            if (el) el.textContent = e.target.value;
+        });
 
         // Translation mode toggle
         document.getElementById('select-translation-mode').addEventListener('change', (e) => {
@@ -874,6 +882,14 @@ class App {
         if (rwPrompt) rwPrompt.value = s.rewrite_prompt || '';
         const rwReflect = document.getElementById('check-rewrite-reflection');
         if (rwReflect) rwReflect.checked = !!s.rewrite_reflection;
+        const rwBatch = document.getElementById('range-rewrite-batch');
+        if (rwBatch) rwBatch.value = s.rewrite_batch_size || 5;
+        const rwBatchVal = document.getElementById('rewrite-batch-value');
+        if (rwBatchVal) rwBatchVal.textContent = s.rewrite_batch_size || 5;
+        const rwConc = document.getElementById('range-rewrite-concurrency');
+        if (rwConc) rwConc.value = s.rewrite_concurrency || 3;
+        const rwConcVal = document.getElementById('rewrite-concurrency-value');
+        if (rwConcVal) rwConcVal.textContent = s.rewrite_concurrency || 3;
 
         // Two-way language selects
         document.getElementById('select-lang-a').value = s.language_a || 'ja';
@@ -1062,6 +1078,8 @@ class App {
         settings.rewrite_configs = this._rewriteConfigs || {};
         settings.rewrite_prompt = document.getElementById('input-rewrite-prompt')?.value.trim() || '';
         settings.rewrite_reflection = document.getElementById('check-rewrite-reflection')?.checked || false;
+        settings.rewrite_batch_size = parseInt(document.getElementById('range-rewrite-batch')?.value || 5);
+        settings.rewrite_concurrency = parseInt(document.getElementById('range-rewrite-concurrency')?.value || 3);
 
         // TTS settings
         settings.tts_provider = document.getElementById('select-tts-provider')?.value || 'edge';
@@ -1659,6 +1677,8 @@ class App {
             translationType: settings.translation_type || 'one_way',
             languageA: settings.language_a,
             languageB: settings.language_b,
+            batchSize: settings.rewrite_batch_size,
+            concurrency: settings.rewrite_concurrency,
         });
         this._setRewriteEnabled(true);
         const mode = settings.rewrite_reflection ? ' · reflection' : '';
