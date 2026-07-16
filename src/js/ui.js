@@ -418,7 +418,7 @@ export class TranscriptUI {
         for (const seg of this.segments) {
             // Speaker label
             if (seg.speaker && seg.speaker !== lastRenderedSpeaker) {
-                html += `<span class="speaker-label">Speaker ${seg.speaker}:</span> `;
+                html += `<span class="speaker-label">Speaker ${this._esc(seg.speaker)}:</span> `;
                 lastRenderedSpeaker = seg.speaker;
             }
 
@@ -439,7 +439,7 @@ export class TranscriptUI {
 
         if (this.provisionalText) {
             if (this.provisionalSpeaker && this.provisionalSpeaker !== lastRenderedSpeaker) {
-                html += `<span class="speaker-label">Speaker ${this.provisionalSpeaker}:</span> `;
+                html += `<span class="speaker-label">Speaker ${this._esc(this.provisionalSpeaker)}:</span> `;
             }
             if (this.provisionalLanguage && this.provisionalLanguage !== lastRenderedLang) {
                 html += `<span class="lang-badge">${this._langEmoji(this.provisionalLanguage)}</span> `;
@@ -479,7 +479,7 @@ export class TranscriptUI {
         for (const seg of this.segments) {
             let speakerHtml = '';
             if (seg.speaker && seg.speaker !== lastSpeaker) {
-                speakerHtml = `<div class="speaker-label">Speaker ${seg.speaker}:</div>`;
+                speakerHtml = `<div class="speaker-label">Speaker ${this._esc(seg.speaker)}:</div>`;
                 lastSpeaker = seg.speaker;
             }
 
@@ -613,6 +613,8 @@ export class TranscriptUI {
             'ms': '🇲🇾', 'tl': '🇵🇭', 'bn': '🇧🇩', 'ta': '🇱🇰',
         };
         const flag = flags[langCode] || '🌐';
-        return `${flag} ${langCode.toUpperCase()}`;
+        // langCode arrives from external API responses — escape before it is
+        // interpolated into innerHTML by the render paths.
+        return `${flag} ${this._esc(String(langCode).toUpperCase())}`;
     }
 }

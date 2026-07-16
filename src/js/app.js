@@ -1190,8 +1190,8 @@ class App {
         if (!list) return;
         const row = document.createElement('div');
         row.className = 'term-row';
-        row.innerHTML = `<input type="text" class="term-source" value="${source}" placeholder="Source" />` +
-            `<input type="text" class="term-target" value="${target}" placeholder="Target" />` +
+        row.innerHTML = `<input type="text" class="term-source" value="${this._escAttr(source)}" placeholder="Source" />` +
+            `<input type="text" class="term-target" value="${this._escAttr(target)}" placeholder="Target" />` +
             `<button type="button" class="btn-remove-term" title="Remove">×</button>`;
         row.querySelector('.btn-remove-term').addEventListener('click', () => row.remove());
         list.appendChild(row);
@@ -2202,7 +2202,7 @@ class App {
     async start() {
         const settings = settingsManager.get();
         this.translationMode = settings.translation_mode || 'soniox';
-        console.log('[App] start() called, translation_mode:', this.translationMode, 'settings:', JSON.stringify(settings));
+        console.log('[App] start() called, translation_mode:', this.translationMode);
 
         // Local MLX needs macOS Apple Silicon — block here (option is selectable
         // but can't actually run on other platforms) instead of crashing.
