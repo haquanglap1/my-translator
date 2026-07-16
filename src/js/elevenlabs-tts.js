@@ -22,6 +22,7 @@ class ElevenLabsTTS {
         this._reconnectAttempts = 0;
         this._maxReconnectAttempts = 3;
         this._intentionalClose = false;
+        this._reconnectTimer = null;
 
         // Instrumentation
         this._sendTimestamps = {};  // text -> timestamp
@@ -129,12 +130,27 @@ class ElevenLabsTTS {
                 return;
             }
 
-            // Auto-reconnect on unexpected close
+            // Auto-reconnect only when there is queued text to deliver.
+            // ElevenLabs closes idle stream-input sockets (~20s of no text);
+            // eagerly reconnecting on those closes loops forever — speak()
+            // already reconnects on demand when the socket is CLOSED.
+            if (this._textQueue.length === 0) {
+                this._setStatus('disconnected');
+                return;
+            }
+
             if (this._reconnectAttempts < this._maxReconnectAttempts) {
                 this._reconnectAttempts++;
                 const delay = this._reconnectAttempts * 2000;
                 console.log(`[ElevenLabs] Reconnecting in ${delay}ms (attempt ${this._reconnectAttempts}/${this._maxReconnectAttempts})`);
-                setTimeout(() => this.connect(), delay);
+                clearTimeout(this._reconnectTimer);
+                this._reconnectTimer = setTimeout(() => {
+                    this._reconnectTimer = null;
+                    // Re-check at fire time: the user may have disabled TTS
+                    // during the backoff window (disconnect() also cancels this
+                    // timer, but guard anyway — connect() resets the flag).
+                    if (!this._intentionalClose) this.connect();
+                }, delay);
             } else {
                 this._setStatus('disconnected');
                 this.onError?.('TTS disconnected after max retries');
@@ -191,6 +207,10 @@ class ElevenLabsTTS {
     disconnect() {
         this._intentionalClose = true;
         this._textQueue = [];
+        if (this._reconnectTimer) {
+            clearTimeout(this._reconnectTimer);
+            this._reconnectTimer = null;
+        }
 
         // Log stats before disconnect
         if (this._stats.requests > 0) {

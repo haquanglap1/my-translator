@@ -91,6 +91,17 @@ export class SonioxClient {
         newWs.onopen = () => {
             console.log('[Soniox] WebSocket OPEN');
 
+            // User hit Stop while this socket was still CONNECTING (disconnect()
+            // can't close a socket it never saw — this.ws was null/old). Bail out
+            // before sending the API key or restarting timers, otherwise the
+            // stopped session resurrects itself and the keepalive holds the
+            // orphaned Soniox session open forever.
+            if (this._intentionalDisconnect) {
+                console.log('[Soniox] Opened after intentional disconnect — closing');
+                try { newWs.close(1000, 'Disconnected before open'); } catch (e) { /* ignore */ }
+                return;
+            }
+
             // Build config message
             const configMsg = {
                 api_key: apiKey,
