@@ -49,6 +49,8 @@ const DEFAULT_SETTINGS = {
   rewrite_api_key: '',
   rewrite_model: 'gpt-4o-mini',
   rewrite_prompt: '',
+  rewrite_reflection: false,
+  rewrite_configs: {},
 };
 
 class SettingsManager {

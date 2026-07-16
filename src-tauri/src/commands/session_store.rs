@@ -20,6 +20,10 @@ pub struct Segment {
     pub ts: String, // "HH:MM:SS"
     pub src: String,
     pub tgt: String,
+    /// LLM re-translation (Rewrite feature). Optional + skipped when absent so
+    /// pre-rewrite session files round-trip unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rw: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -283,8 +287,25 @@ pub fn update_session_title(app: AppHandle, id: String, title: String) -> Result
     Ok(())
 }
 
+/// Export text pick: default = Soniox translation; "rewrite" = the LLM
+/// re-translation with per-segment fallback to the Soniox one.
+fn export_text<'a>(seg: &'a Segment, variant: Option<&str>) -> &'a str {
+    if variant == Some("rewrite") {
+        if let Some(rw) = seg.rw.as_deref() {
+            if !rw.trim().is_empty() {
+                return rw;
+            }
+        }
+    }
+    &seg.tgt
+}
+
 #[tauri::command]
-pub fn export_session_srt(app: AppHandle, id: String) -> Result<String, String> {
+pub fn export_session_srt(
+    app: AppHandle,
+    id: String,
+    variant: Option<String>,
+) -> Result<String, String> {
     validate_id(&id)?;
     let dir = sessions_dir(&app)?;
     let (_, json_path) = session_paths(&dir, &id);
@@ -306,7 +327,10 @@ pub fn export_session_srt(app: AppHandle, id: String) -> Result<String, String> 
         };
         out.push_str(&format!(
             "{}\n{},000 --> {},000\n{}\n\n",
-            idx, start, end, seg.tgt
+            idx,
+            start,
+            end,
+            export_text(seg, variant.as_deref())
         ));
         idx += 1;
     }
@@ -314,7 +338,11 @@ pub fn export_session_srt(app: AppHandle, id: String) -> Result<String, String> 
 }
 
 #[tauri::command]
-pub fn export_session_txt(app: AppHandle, id: String) -> Result<String, String> {
+pub fn export_session_txt(
+    app: AppHandle,
+    id: String,
+    variant: Option<String>,
+) -> Result<String, String> {
     validate_id(&id)?;
     let dir = sessions_dir(&app)?;
     let (_, json_path) = session_paths(&dir, &id);
@@ -325,7 +353,7 @@ pub fn export_session_txt(app: AppHandle, id: String) -> Result<String, String> 
         .chunks
         .iter()
         .flat_map(|c| c.segments.iter())
-        .map(|s| s.tgt.clone())
+        .map(|s| export_text(s, variant.as_deref()).to_string())
         .collect();
     Ok(lines.join("\n"))
 }

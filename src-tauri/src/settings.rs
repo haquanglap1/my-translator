@@ -118,6 +118,26 @@ pub struct Settings {
     /// Rewrite: extra instructions appended to the system prompt
     #[serde(default)]
     pub rewrite_prompt: String,
+    /// Rewrite: reflection mode — 3-stage translate/critique/refine in one call.
+    /// Higher quality, slower and pricier; off by default for realtime.
+    #[serde(default)]
+    pub rewrite_reflection: bool,
+    /// Rewrite: per-provider saved config, so switching presets in Settings
+    /// never loses an already-entered key/model. Keyed by provider id
+    /// ("openai" | "deepseek" | "gemini" | "siliconcloud" | "ollama" |
+    /// "lmstudio" | "custom"). The flat rewrite_* fields above always mirror
+    /// the ACTIVE provider's values (what the rewriter actually reads).
+    #[serde(default)]
+    pub rewrite_configs: std::collections::HashMap<String, RewriteProviderConfig>,
+}
+
+/// One provider's saved Rewrite endpoint config (see Settings::rewrite_configs).
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct RewriteProviderConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
 }
 
 fn default_rewrite_provider() -> String {
@@ -173,6 +193,8 @@ impl Default for Settings {
             rewrite_api_key: String::new(),
             rewrite_model: default_rewrite_model(),
             rewrite_prompt: String::new(),
+            rewrite_reflection: false,
+            rewrite_configs: Default::default(),
         }
     }
 }

@@ -164,3 +164,65 @@ pub async fn llm_test_connection(
     ]);
     chat_completion(&base_url, &api_key, &model, messages, 0.0).await
 }
+
+/// Chat-capable models are the target — filter out obvious non-text ids
+/// (VideoCaptioner's blocklist approach; ids are provider-defined free text).
+const NON_TEXT_MODEL_MARKERS: &[&str] = &[
+    "tts", "transcribe", "whisper", "audio", "realtime", "embedding", "embed", "vision",
+    "image", "dall-e", "moderation", "search", "rerank",
+];
+
+/// Populate the model picker: GET {base_url}/models. Best-effort — errors are
+/// returned so the UI can fall back to manual entry.
+#[tauri::command]
+pub async fn llm_list_models(base_url: String, api_key: String) -> Result<Vec<String>, String> {
+    let base = base_url.trim().trim_end_matches('/');
+    if !base.starts_with("http://") && !base.starts_with("https://") {
+        return Err("Base URL must start with http:// or https://".into());
+    }
+    let api_key = api_key.trim();
+    let redact = |s: &str| {
+        if api_key.is_empty() {
+            s.to_string()
+        } else {
+            s.replace(api_key, "***")
+        }
+    };
+
+    let resp = client()
+        .get(format!("{base}/models"))
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|e| format!("Model list failed: {}", redact(&e.to_string())))?;
+
+    let status = resp.status().as_u16();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("Model list read failed: {}", redact(&e.to_string())))?;
+    if !(200..300).contains(&status) {
+        return Err(redact(&friendly_status_error(status, &text)));
+    }
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(&text).map_err(|_| "Model list: non-JSON response".to_string())?;
+    let mut models: Vec<String> = parsed
+        .pointer("/data")
+        .and_then(|d| d.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m.pointer("/id").and_then(|i| i.as_str()))
+                .filter(|id| {
+                    let lower = id.to_lowercase();
+                    !NON_TEXT_MODEL_MARKERS.iter().any(|mark| lower.contains(mark))
+                })
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    models.sort();
+    models.dedup();
+    Ok(models)
+}

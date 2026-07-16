@@ -275,6 +275,8 @@
           </button>
           <button id="btn-session-export-srt" class="btn-secondary small" title="Export as .srt">.srt</button>
           <button id="btn-session-export-txt" class="btn-secondary small" title="Export as .txt">.txt</button>
+          <button id="btn-session-export-srt-ai" class="btn-secondary small" title="Export bản dịch AI (Rewrite) as .srt" style="display:none">.srt ✨</button>
+          <button id="btn-session-export-txt-ai" class="btn-secondary small" title="Export bản dịch AI (Rewrite) as .txt" style="display:none">.txt ✨</button>
           <button id="btn-session-copy" class="session-copy-btn" title="Copy content">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
@@ -424,6 +426,11 @@
             <span class="field-label">Provider</span>
             <select id="select-rewrite-provider">
               <option value="openai">OpenAI</option>
+              <option value="deepseek">DeepSeek</option>
+              <option value="gemini">Google Gemini</option>
+              <option value="siliconcloud">SiliconCloud</option>
+              <option value="ollama">Ollama (local)</option>
+              <option value="lmstudio">LM Studio (local)</option>
               <option value="custom">Custom (OpenAI-compatible)</option>
             </select>
           </div>
@@ -445,7 +452,15 @@
           </div>
           <div style="margin-bottom: 8px;">
             <span class="field-label">Model</span>
-            <input type="text" id="input-rewrite-model" placeholder="gpt-4o-mini" autocomplete="off" />
+            <input type="text" id="input-rewrite-model" list="rewrite-model-list" placeholder="gpt-4o-mini" autocomplete="off" />
+            <datalist id="rewrite-model-list"></datalist>
+            <p class="hint">Bấm Test để tự tải danh sách model của endpoint.</p>
+          </div>
+          <div style="margin-bottom: 8px;">
+            <label class="hint" style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <input type="checkbox" id="check-rewrite-reflection" />
+              Chế độ chất lượng cao (reflection) — dịch 3 bước trong 1 lần gọi, chậm và tốn token hơn
+            </label>
           </div>
           <div>
             <span class="field-label">Prompt bổ sung (tuỳ chọn)</span>

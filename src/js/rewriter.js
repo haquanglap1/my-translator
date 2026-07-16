@@ -53,8 +53,12 @@ export class Rewriter {
     /**
      * (Re)configure from settings. Safe to call while enabled — applies to the
      * next request. `terms` = [{source, target}], `generalContext` = [{key, value}].
+     * `translationType` 'two_way' + languageA/B translates each line toward the
+     * other language of the pair; default 'one_way' targets targetLanguage.
+     * `reflection` switches to the 3-stage translate→critique→refine prompt.
      */
-    configure({ baseUrl, apiKey, model, targetLanguage, terms, generalContext, promptExtra }) {
+    configure({ baseUrl, apiKey, model, targetLanguage, terms, generalContext, promptExtra,
+                reflection, translationType, languageA, languageB }) {
         this._cfg = {
             baseUrl: (baseUrl || '').trim(),
             apiKey: (apiKey || '').trim(),
@@ -63,6 +67,10 @@ export class Rewriter {
             terms: terms || [],
             generalContext: generalContext || [],
             promptExtra: (promptExtra || '').trim(),
+            reflection: !!reflection,
+            translationType: translationType || 'one_way',
+            languageA: languageA || '',
+            languageB: languageB || '',
         };
     }
 
@@ -155,10 +163,11 @@ export class Rewriter {
             if (gen !== this._generation) return; // disabled while in flight
 
             for (const seg of batch) {
-                const text = result && typeof result === 'object' ? result[String(seg.id)] : null;
-                if (typeof text === 'string' && text.trim()) {
-                    this.onRewrite?.(seg.id, text.trim());
-                    this._recentPairs.push({ src: seg.text, dst: text.trim() });
+                const raw = result && typeof result === 'object' ? result[String(seg.id)] : null;
+                const text = this._normalizeValue(raw);
+                if (text) {
+                    this.onRewrite?.(seg.id, text);
+                    this._recentPairs.push({ src: seg.text, dst: text });
                 } else {
                     this.onRewriteError?.(seg.id);
                 }
@@ -191,15 +200,49 @@ export class Rewriter {
 
     _systemPrompt() {
         const cfg = this._cfg;
-        const langName = LANG_NAMES[cfg.targetLanguage] || cfg.targetLanguage;
-        const lines = [
-            `You are a professional real-time interpreter. Translate each value of the JSON object you receive into ${langName}.`,
-            'Rules:',
-            '- Respond with ONLY a JSON object using EXACTLY the same keys as the input — no extra text, no code fences.',
-            '- One-to-one: never merge, split, drop, or add entries.',
-            '- Values are live speech transcripts: translate naturally and idiomatically; keep names, numbers and units accurate.',
-            '- If a value is unintelligible noise, return it unchanged.',
-        ];
+        const langOf = code => LANG_NAMES[code] || code;
+
+        // Direction: one-way targets a fixed language; two-way flips each line
+        // toward the other language of the A/B pair (per-line detection is the
+        // model's job — language metadata per segment is not reliable enough).
+        let task;
+        if (cfg.translationType === 'two_way' && cfg.languageA && cfg.languageB) {
+            const a = langOf(cfg.languageA);
+            const b = langOf(cfg.languageB);
+            task = `You are a professional real-time interpreter for a bilingual ${a} ↔ ${b} conversation. ` +
+                `For each value of the JSON object you receive: if the text is in ${a}, translate it into ${b}; ` +
+                `if it is in ${b}, translate it into ${a}.`;
+        } else {
+            task = `You are a professional real-time interpreter. Translate each value of the JSON object you receive into ${langOf(cfg.targetLanguage)}.`;
+        }
+
+        const lines = [task];
+        if (cfg.reflection) {
+            // 3-stage single-call reflection (VideoCaptioner's reflect.md,
+            // condensed): draft → critique → natural rewrite, nested per key.
+            lines.push(
+                'For EACH key work in three stages and output all of them:\n' +
+                '1. "initial": your direct translation.\n' +
+                '2. "reflection": a one-sentence critique — what sounds literal, awkward, or machine-translated.\n' +
+                '3. "native": the improved translation a native speaker would actually say.\n' +
+                'Respond with ONLY a JSON object using EXACTLY the same keys as the input; each value is an object ' +
+                'with "initial", "reflection" and "native" — no extra text, no code fences.'
+            );
+            lines.push([
+                'Rules:',
+                '- One-to-one: never merge, split, drop, or add entries.',
+                '- Values are live speech transcripts: keep names, numbers and units accurate.',
+                '- If a value is unintelligible noise, return it unchanged as "native".',
+            ].join('\n'));
+        } else {
+            lines.push([
+                'Rules:',
+                '- Respond with ONLY a JSON object using EXACTLY the same keys as the input — no extra text, no code fences.',
+                '- One-to-one: never merge, split, drop, or add entries.',
+                '- Values are live speech transcripts: translate naturally and idiomatically; keep names, numbers and units accurate.',
+                '- If a value is unintelligible noise, return it unchanged.',
+            ].join('\n'));
+        }
         if (cfg.terms.length > 0) {
             const glossary = cfg.terms
                 .filter(t => t.source && t.target)
@@ -245,11 +288,23 @@ export class Rewriter {
         }
     }
 
+    /**
+     * Usable translation out of one response value: plain string (standard) or
+     * the "native" field of a reflection object (falling back to "initial" when
+     * the model deemed its draft already natural and skipped the rewrite).
+     */
+    _normalizeValue(v) {
+        if (typeof v === 'string' && v.trim()) return v.trim();
+        if (v && typeof v === 'object') {
+            const cand = v.native ?? v.native_translation ?? v.initial ?? v.initial_translation;
+            if (typeof cand === 'string' && cand.trim()) return cand.trim();
+        }
+        return null;
+    }
+
     _covers(result, keys) {
-        return result && typeof result === 'object' && keys.every(k => {
-            const v = result[k];
-            return typeof v === 'string' && v.trim();
-        });
+        return result && typeof result === 'object' &&
+            keys.every(k => this._normalizeValue(result[k]) !== null);
     }
 }
 

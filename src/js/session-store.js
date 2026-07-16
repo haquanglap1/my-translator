@@ -33,6 +33,11 @@ export class SessionStore {
         this._persistChain = Promise.resolve();
         this._lastPersistAt = 0;
         this._autosaveTimer = null;
+        // Rewrite plumbing: UI segment id → stored segment. The LLM result
+        // usually lands AFTER addSegment, but can also land BEFORE it (the
+        // rewriter races the Soniox translation) — early arrivals wait here.
+        this._segById = new Map();
+        this._pendingRewrites = new Map();
     }
 
     init({ engine, sourceLang, targetLang } = {}) {
@@ -50,6 +55,8 @@ export class SessionStore {
         this._persistedMutations = 0;
         this._persistChain = Promise.resolve();
         this._lastPersistAt = Date.now();
+        this._segById = new Map();
+        this._pendingRewrites = new Map();
     }
 
     static async resume(id) {
@@ -79,21 +86,50 @@ export class SessionStore {
         };
     }
 
-    addSegment(src, tgt) {
+    addSegment(src, tgt, segId = null) {
         if (!this.currentChunk) {
             this.beginChunk();
         }
-        this.currentChunk.segments.push({
+        const seg = {
             ts: this._timeStr(new Date()),
             src: src || '',
             tgt: tgt || '',
-        });
+        };
+        if (segId != null) {
+            const early = this._pendingRewrites.get(segId);
+            if (early) {
+                seg.rw = early;
+                this._pendingRewrites.delete(segId);
+            }
+            this._segById.set(segId, seg);
+        }
+        this.currentChunk.segments.push(seg);
         this._mutations++;
         this._scheduleAutosave();
     }
 
+    /**
+     * Attach the LLM re-translation (Rewrite) to its segment by UI segment id.
+     * Arrivals for segments not stored yet are parked until addSegment claims
+     * them; the park is cleared per chunk so dropped segments can't pile up.
+     */
+    updateSegmentRewrite(segId, text) {
+        if (segId == null || !text) return;
+        const seg = this._segById.get(segId);
+        if (seg) {
+            seg.rw = text;
+            this._mutations++;
+            this._scheduleAutosave();
+        } else {
+            this._pendingRewrites.set(segId, text);
+        }
+    }
+
     endChunk() {
         this._cancelAutosave();
+        // Rewrites that never found their segment (stale originals) die with
+        // the chunk — a new chunk starts clean.
+        this._pendingRewrites.clear();
         if (!this.currentChunk) return;
         this.currentChunk.ended_at = new Date().toISOString();
         if (this.currentChunk.segments.length > 0) {
@@ -313,6 +349,9 @@ export class SessionStore {
                     lines.push(`→ ${seg.tgt}`);
                 } else {
                     lines.push(`[${seg.ts}] ${seg.tgt}`);
+                }
+                if (seg.rw) {
+                    lines.push(`✨ ${seg.rw}`);
                 }
                 lines.push('');
             }

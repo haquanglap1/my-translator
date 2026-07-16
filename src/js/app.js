@@ -27,6 +27,19 @@ import {
 const { invoke, Channel } = window.__TAURI__.core;
 const { getCurrentWindow } = window.__TAURI__.window;
 
+// Rewrite provider presets — everything speaks the OpenAI-compatible
+// chat/completions dialect, so a preset is just base URL + suggested model
+// (+ the dummy key local runtimes expect). Modeled on VideoCaptioner's registry.
+const REWRITE_PRESETS = {
+    openai: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+    deepseek: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+    gemini: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/', model: 'gemini-2.0-flash' },
+    siliconcloud: { baseUrl: 'https://api.siliconflow.cn/v1', model: '' },
+    ollama: { baseUrl: 'http://localhost:11434/v1', model: '', key: 'ollama' },
+    lmstudio: { baseUrl: 'http://localhost:1234/v1', model: '', key: 'lm-studio' },
+    custom: { baseUrl: '', model: '' },
+};
+
 // Static fallback for Microsoft v2 voices when the live list endpoint is unreachable.
 const MS_VOICE_FALLBACK = [
     { short_name: 'vi-VN-HoaiMyNeural', friendly_name: 'HoaiMy', gender: 'Female', locale: 'vi-VN' },
@@ -234,9 +247,11 @@ class App {
             }
         });
 
-        // Export session
+        // Export session (plain = Soniox translation; -ai = LLM rewrite variant)
         document.getElementById('btn-session-export-srt')?.addEventListener('click', () => this._exportCurrentSession('srt'));
         document.getElementById('btn-session-export-txt')?.addEventListener('click', () => this._exportCurrentSession('txt'));
+        document.getElementById('btn-session-export-srt-ai')?.addEventListener('click', () => this._exportCurrentSession('srt', 'rewrite'));
+        document.getElementById('btn-session-export-txt-ai')?.addEventListener('click', () => this._exportCurrentSession('txt', 'rewrite'));
 
         // Close button (overlay) — flows through the onCloseRequested hook,
         // which flushes the session before the app exits.
@@ -391,14 +406,7 @@ class App {
             if (input) input.type = input.type === 'password' ? 'text' : 'password';
         });
         document.getElementById('select-rewrite-provider')?.addEventListener('change', (e) => {
-            // Preset autofill — only overwrite when switching TO a known preset,
-            // never wipe a custom URL the user already typed.
-            if (e.target.value === 'openai') {
-                const base = document.getElementById('input-rewrite-base-url');
-                const model = document.getElementById('input-rewrite-model');
-                if (base) base.value = 'https://api.openai.com/v1';
-                if (model && !model.value.trim()) model.value = 'gpt-4o-mini';
-            }
+            this._onRewriteProviderChange(e.target.value);
         });
         document.getElementById('btn-test-rewrite')?.addEventListener('click', () => this._testRewriteConnection());
 
@@ -599,6 +607,7 @@ class App {
         // Rewrite results attach by segment id — order of arrival is irrelevant.
         rewriter.onRewrite = (segId, text) => {
             this.transcriptUI.addRewrite(segId, text);
+            sessionStore.updateSegmentRewrite(segId, text);
         };
         rewriter.onRewriteError = (segId) => {
             this.transcriptUI.markRewriteError(segId);
@@ -614,7 +623,9 @@ class App {
         this._sonioxOriginalQueue = [];
         sonioxClient.onOriginal = (text, speaker, language) => {
             const segId = this.transcriptUI.addOriginal(text, speaker, language);
-            this._sonioxOriginalQueue.push(text);
+            // Carry the UI segment id with the queued source so the stored
+            // segment can receive its rewrite later (results attach by id).
+            this._sonioxOriginalQueue.push({ text, segId });
             if (this.rewriteEnabled) {
                 rewriter.push(segId, text);
             }
@@ -622,8 +633,8 @@ class App {
 
         sonioxClient.onTranslation = (text) => {
             this.transcriptUI.addTranslation(text);
-            const src = this._sonioxOriginalQueue.shift() || '';
-            sessionStore.addSegment(src, text);
+            const item = this._sonioxOriginalQueue.shift();
+            sessionStore.addSegment(item?.text || '', text, item?.segId ?? null);
             this._speakIfEnabled(text);
         };
 
@@ -847,9 +858,12 @@ class App {
         document.getElementById('select-translation-type').value = translationType;
         this._updateTranslationTypeUI(translationType);
 
-        // Rewrite (LLM re-translation)
+        // Rewrite (LLM re-translation). Per-provider configs are kept in a form
+        // buffer so switching presets never loses an entered key/model.
+        this._rewriteConfigs = { ...(s.rewrite_configs || {}) };
+        this._rewriteFormProvider = s.rewrite_provider || 'openai';
         const rwProvider = document.getElementById('select-rewrite-provider');
-        if (rwProvider) rwProvider.value = s.rewrite_provider || 'openai';
+        if (rwProvider) rwProvider.value = this._rewriteFormProvider;
         const rwBase = document.getElementById('input-rewrite-base-url');
         if (rwBase) rwBase.value = s.rewrite_base_url || 'https://api.openai.com/v1';
         const rwKey = document.getElementById('input-rewrite-key');
@@ -858,6 +872,8 @@ class App {
         if (rwModel) rwModel.value = s.rewrite_model || 'gpt-4o-mini';
         const rwPrompt = document.getElementById('input-rewrite-prompt');
         if (rwPrompt) rwPrompt.value = s.rewrite_prompt || '';
+        const rwReflect = document.getElementById('check-rewrite-reflection');
+        if (rwReflect) rwReflect.checked = !!s.rewrite_reflection;
 
         // Two-way language selects
         document.getElementById('select-lang-a').value = s.language_a || 'ja';
@@ -1034,12 +1050,18 @@ class App {
             };
         }
 
-        // Rewrite (LLM re-translation)
-        settings.rewrite_provider = document.getElementById('select-rewrite-provider')?.value || 'openai';
-        settings.rewrite_base_url = document.getElementById('input-rewrite-base-url')?.value.trim() || 'https://api.openai.com/v1';
-        settings.rewrite_api_key = document.getElementById('input-rewrite-key')?.value.trim() || '';
-        settings.rewrite_model = document.getElementById('input-rewrite-model')?.value.trim() || 'gpt-4o-mini';
+        // Rewrite (LLM re-translation): flat fields mirror the ACTIVE provider,
+        // the map keeps every provider's entered config.
+        this._stashRewriteForm();
+        const rwActiveProvider = this._rewriteFormProvider || 'openai';
+        const rwActive = (this._rewriteConfigs || {})[rwActiveProvider] || {};
+        settings.rewrite_provider = rwActiveProvider;
+        settings.rewrite_base_url = rwActive.base_url || 'https://api.openai.com/v1';
+        settings.rewrite_api_key = rwActive.api_key || '';
+        settings.rewrite_model = rwActive.model || 'gpt-4o-mini';
+        settings.rewrite_configs = this._rewriteConfigs || {};
         settings.rewrite_prompt = document.getElementById('input-rewrite-prompt')?.value.trim() || '';
+        settings.rewrite_reflection = document.getElementById('check-rewrite-reflection')?.checked || false;
 
         // TTS settings
         settings.tts_provider = document.getElementById('select-tts-provider')?.value || 'edge';
@@ -1633,9 +1655,14 @@ class App {
             terms: settings.custom_context?.translation_terms || [],
             generalContext: settings.custom_context?.general || [],
             promptExtra: settings.rewrite_prompt,
+            reflection: settings.rewrite_reflection,
+            translationType: settings.translation_type || 'one_way',
+            languageA: settings.language_a,
+            languageB: settings.language_b,
         });
         this._setRewriteEnabled(true);
-        this._showToast(`Rewrite ON ✨ (${settings.rewrite_model})`, 'success');
+        const mode = settings.rewrite_reflection ? ' · reflection' : '';
+        this._showToast(`Rewrite ON ✨ (${settings.rewrite_model}${mode})`, 'success');
     }
 
     /**
@@ -2284,6 +2311,36 @@ class App {
         }
     }
 
+    /** Snapshot the rewrite form fields under the provider they belong to. */
+    _stashRewriteForm() {
+        if (!this._rewriteConfigs) this._rewriteConfigs = {};
+        if (!this._rewriteFormProvider) this._rewriteFormProvider = 'openai';
+        this._rewriteConfigs[this._rewriteFormProvider] = {
+            base_url: document.getElementById('input-rewrite-base-url')?.value.trim() || '',
+            api_key: document.getElementById('input-rewrite-key')?.value.trim() || '',
+            model: document.getElementById('input-rewrite-model')?.value.trim() || '',
+        };
+    }
+
+    /** Switch preset: stash the old provider's fields, load the new one's. */
+    _onRewriteProviderChange(newProvider) {
+        this._stashRewriteForm();
+        this._rewriteFormProvider = newProvider;
+        const saved = (this._rewriteConfigs || {})[newProvider];
+        const preset = REWRITE_PRESETS[newProvider] || {};
+        const base = document.getElementById('input-rewrite-base-url');
+        const key = document.getElementById('input-rewrite-key');
+        const model = document.getElementById('input-rewrite-model');
+        if (base) base.value = saved?.base_url || preset.baseUrl || '';
+        if (key) key.value = saved?.api_key || preset.key || '';
+        if (model) model.value = saved?.model || preset.model || '';
+        // Model suggestions belong to the previous endpoint — clear them.
+        const list = document.getElementById('rewrite-model-list');
+        if (list) list.innerHTML = '';
+        const statusEl = document.getElementById('key-status-rewrite');
+        if (statusEl) { statusEl.className = 'key-status'; statusEl.textContent = ''; }
+    }
+
     // Rewrite: one real chat round-trip through the Rust command — validates
     // base URL, key, and model name in a single call (works for any
     // OpenAI-compatible endpoint, no CORS involved).
@@ -2312,6 +2369,21 @@ class App {
             await invoke('llm_test_connection', { baseUrl, apiKey, model });
             statusEl.className = 'key-status ok';
             statusEl.textContent = '✓ connected';
+            // Refresh the model datalist from the live endpoint. Best-effort:
+            // manual entry keeps working when /models is unsupported.
+            try {
+                const models = await invoke('llm_list_models', { baseUrl, apiKey });
+                const list = document.getElementById('rewrite-model-list');
+                if (list && Array.isArray(models) && models.length > 0) {
+                    list.innerHTML = '';
+                    for (const m of models) {
+                        const opt = document.createElement('option');
+                        opt.value = m;
+                        list.appendChild(opt);
+                    }
+                    statusEl.textContent = `✓ connected · ${models.length} models`;
+                }
+            } catch { /* model list is optional */ }
         } catch (e) {
             statusEl.className = 'key-status bad';
             const msg = String(e);
@@ -3363,6 +3435,15 @@ class App {
                 const result = await invoke('read_session', { id });
                 if (content) content.textContent = result.md;
                 if (title) title.textContent = result.json.title || id;
+                // AI-variant export buttons only make sense when at least one
+                // segment actually carries a rewrite.
+                const hasRewrite = (result.json.chunks || []).some(
+                    c => (c.segments || []).some(s => s.rw)
+                );
+                document.getElementById('btn-session-export-srt-ai')
+                    ?.style.setProperty('display', hasRewrite ? '' : 'none');
+                document.getElementById('btn-session-export-txt-ai')
+                    ?.style.setProperty('display', hasRewrite ? '' : 'none');
             }
         } catch (err) {
             if (content) content.textContent = `Error loading session: ${err}`;
@@ -3378,7 +3459,7 @@ class App {
         return `${sec}s`;
     }
 
-    async _exportCurrentSession(format) {
+    async _exportCurrentSession(format, variant = null) {
         const cur = this._currentViewedSession;
         if (!cur || cur.isLegacy) {
             this._showToast('Cannot export legacy sessions', 'error');
@@ -3386,12 +3467,12 @@ class App {
         }
         try {
             const cmd = format === 'srt' ? 'export_session_srt' : 'export_session_txt';
-            const text = await invoke(cmd, { id: cur.id });
+            const text = await invoke(cmd, { id: cur.id, variant });
             const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
             a.href = url;
-            a.download = `${cur.id}.${format}`;
+            a.download = `${cur.id}${variant === 'rewrite' ? '-ai' : ''}.${format}`;
             document.body.appendChild(a);
             a.click();
             document.body.removeChild(a);
