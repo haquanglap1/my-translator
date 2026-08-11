@@ -3,17 +3,25 @@
  * LLM (OpenAI, DeepSeek, Gemini, Ollama, custom base URL...), independent of the
  * Soniox translation shown in the left column.
  *
- * Design (adapted from VideoCaptioner's llm_translator, tuned for realtime):
- * - HTTP goes through the Rust `llm_rewrite` command — keeps the CSP host
- *   allowlist intact and dodges CORS (most providers don't allow browser calls).
- * - Micro-batching: segments buffer until FLUSH_MAX_ITEMS or FLUSH_DELAY_MS.
- * - Payload is a JSON object keyed by segment id; the model must return the same
- *   keys. One corrective round on key mismatch, then per-segment error fallback.
- * - Results attach by segment id, never FIFO — out-of-order responses are safe.
- * - Rolling context of recent pairs keeps terminology consistent across batches.
+ * Pipeline (VideoCaptioner's llm_translator, tuned for realtime — see
+ * rewrite-core.js for the prompts, agent loop and cache):
+ * - Segments are ROUTED first: a line already in the target language is never
+ *   sent and never translated, and lines are grouped by detected source language
+ *   so each request states its direction explicitly instead of guessing.
+ * - Short repeats ("네", "okay") are served from an in-memory cache with no call.
+ * - Whatever is left micro-batches until batchSize or the flush delay, then goes
+ *   out as an index-keyed JSON payload through a bounded worker pool.
+ * - Each batch carries the lines immediately before it (source + translation, in
+ *   dispatch order) plus a periodically refreshed conversation brief, so a batch
+ *   is never translated blind to the conversation around it.
+ * - Results attach by segment id, never FIFO — out-of-order responses are safe,
+ *   and partial batches paint as soon as their keys resolve.
  */
 
-const { invoke } = window.__TAURI__.core;
+import {
+    LANG_NAMES, routeLine, buildSystemPrompt, buildUserContent, runAgentLoop,
+    callLLM, RewriteCache, settingsSignature, buildBrief,
+} from './rewrite-core.js';
 
 // Batch size and concurrency are user-configurable (Settings → Rewrite,
 // VideoCaptioner's batch_size/thread_num) — these are the fallbacks/limits.
@@ -22,52 +30,69 @@ const MAX_BATCH_SIZE = 10;
 const DEFAULT_CONCURRENCY = 3;  // concurrent LLM requests
 const MAX_CONCURRENCY = 8;
 const FLUSH_DELAY_MS = 800;     // dispatch a short batch after this long anyway
-const ROLLING_PAIRS = 5;        // recent (source → rewrite) pairs fed back as context
+const IDLE_FLUSH_MS = 250;      // ...much sooner when nothing else is in flight
+const MAX_ROUNDS = 2;           // initial call + 1 corrective round (realtime budget)
+const CONTEXT_LINES = 6;        // preceding lines quoted as context per batch
+const HISTORY_CAP = 60;
 const MAX_CONSECUTIVE_ERRORS = 3;
 
-// Prompt-friendly names for the target_language codes offered in Settings.
-// Exported for the offline session rewriter, which builds its own prompts.
-export const LANG_NAMES = {
-    vi: 'Vietnamese', en: 'English', ja: 'Japanese', ko: 'Korean',
-    zh: 'Chinese', fr: 'French', de: 'German', es: 'Spanish',
-    th: 'Thai', id: 'Indonesian', pt: 'Portuguese', ru: 'Russian',
-};
+// Conversation brief: first one early enough to help, then occasional refreshes.
+const BRIEF_FIRST_AT = 20;      // source lines before the first brief
+const BRIEF_EVERY = 60;         // ...and every this many lines after
+const BRIEF_LINES_CAP = 400;
+
+export { LANG_NAMES };
 
 export class Rewriter {
     constructor() {
         this.enabled = false;
         this._cfg = null;
 
-        this._buffer = [];        // [{id, text}] not yet flushed
+        this._buffer = [];         // [{id, text, from, to}] not yet flushed
         this._flushTimer = null;
         this._waitingBatches = []; // flushed batches waiting for an inflight slot
         this._inflight = 0;
-        this._recentPairs = [];   // [{src, dst}]
         this._consecutiveErrors = 0;
         // Bumped on disable/abort — any response from an older generation is stale
         // and must not touch the UI.
         this._generation = 0;
 
+        this._cache = new RewriteCache();
+        this._resetConversation();
+
         // Callbacks
         this.onRewrite = null;      // (segmentId, text) => {}
+        this.onSkip = null;         // (segmentId, text) => {} — already in target language
         this.onRewriteError = null; // (segmentId) => {}
         this.onFatal = null;        // (message) => {} — caller should toggle off
+    }
+
+    /** Per-conversation state: context history and the running brief. */
+    _resetConversation() {
+        this._history = [];        // [{src, dst}] in dispatch order
+        this._brief = '';
+        this._briefLines = [];
+        this._briefInFlight = false;
+        this._nextBriefAt = BRIEF_FIRST_AT;
+        this._sig = '';
     }
 
     /**
      * (Re)configure from settings. Safe to call while enabled — applies to the
      * next request. `terms` = [{source, target}], `generalContext` = [{key, value}].
      * `translationType` 'two_way' + languageA/B translates each line toward the
-     * other language of the pair; default 'one_way' targets targetLanguage.
-     * `reflection` switches to the 3-stage translate→critique→refine prompt.
+     * other language of the pair; default 'one_way' targets targetLanguage and
+     * skips lines already in it. `reflection` switches to the 3-stage prompt;
+     * `autoContext` enables the periodic conversation brief.
      */
     configure({ baseUrl, apiKey, model, targetLanguage, terms, generalContext, promptExtra,
-                reflection, translationType, languageA, languageB, batchSize, concurrency }) {
+                reflection, translationType, languageA, languageB, batchSize, concurrency,
+                autoContext }) {
         const clamp = (v, lo, hi, dflt) => {
             const n = parseInt(v, 10);
             return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : dflt;
         };
-        this._cfg = {
+        const next = {
             baseUrl: (baseUrl || '').trim(),
             apiKey: (apiKey || '').trim(),
             model: (model || '').trim(),
@@ -81,7 +106,24 @@ export class Rewriter {
             languageB: languageB || '',
             batchSize: clamp(batchSize, 1, MAX_BATCH_SIZE, DEFAULT_BATCH_SIZE),
             concurrency: clamp(concurrency, 1, MAX_CONCURRENCY, DEFAULT_CONCURRENCY),
+            autoContext: autoContext !== false,
         };
+
+        // A different model or language pair invalidates the brief and every
+        // cached line; batch/concurrency tweaks do not.
+        const prev = this._cfg;
+        const meaningChanged = !prev ||
+            prev.model !== next.model ||
+            prev.targetLanguage !== next.targetLanguage ||
+            prev.translationType !== next.translationType ||
+            prev.languageA !== next.languageA ||
+            prev.languageB !== next.languageB;
+        this._cfg = next;
+        if (meaningChanged) {
+            this._cache.clear();
+            this._resetConversation();
+        }
+        this._sig = settingsSignature(next, this._brief);
     }
 
     get isConfigured() {
@@ -99,25 +141,58 @@ export class Rewriter {
         this._generation++;
         this._buffer = [];
         this._waitingBatches = [];
-        this._recentPairs = [];
         if (this._flushTimer) {
             clearTimeout(this._flushTimer);
             this._flushTimer = null;
         }
     }
 
-    /** Queue one finalized source segment for re-translation. */
-    push(segmentId, text) {
-        if (!this.enabled || !this.isConfigured || !text?.trim()) return;
+    /** New recording session: forget the previous conversation's context. */
+    reset() {
+        this.disable();
+        this._cache.clear();
+        this._resetConversation();
+        if (this._cfg) this._sig = settingsSignature(this._cfg, '');
+    }
 
-        this._buffer.push({ id: segmentId, text: text.trim() });
+    /**
+     * Queue one finalized source segment. `language` is Soniox's detected
+     * language tag for the segment (may be null) and decides both whether the
+     * line is sent at all and which direction it is translated in.
+     */
+    push(segmentId, text, language = null) {
+        if (!this.enabled || !this.isConfigured || !text?.trim()) return;
+        const clean = text.trim();
+
+        this._recordForBrief(clean);
+
+        const route = routeLine(language, this._cfg);
+        if (route.skip) {
+            // Already in the target language: not sent, not translated — it is
+            // its own output. It still counts as conversation context.
+            this._history.push({ src: clean, dst: null });
+            this._trimHistory();
+            this.onSkip?.(segmentId, clean);
+            return;
+        }
+
+        const dir = `${route.from}>${route.to}`;
+        const cached = this._cache.get(this._sig, dir, clean);
+        if (cached) {
+            this._history.push({ src: clean, dst: cached });
+            this._trimHistory();
+            this.onRewrite?.(segmentId, cached);
+            return;
+        }
+
+        this._buffer.push({ id: segmentId, text: clean, from: route.from, to: route.to });
         if (this._buffer.length >= this._cfg.batchSize) {
             this._flush();
         } else if (this._inflight === 0 && this._waitingBatches.length === 0 && this._buffer.length === 1) {
             // Idle pipeline: don't sit on a lone sentence for the full delay —
             // a short debounce only gathers what's said in the same breath.
             clearTimeout(this._flushTimer);
-            this._flushTimer = setTimeout(() => this._flush(), 250);
+            this._flushTimer = setTimeout(() => this._flush(), IDLE_FLUSH_MS);
         } else if (!this._flushTimer) {
             this._flushTimer = setTimeout(() => this._flush(), FLUSH_DELAY_MS);
         }
@@ -129,9 +204,26 @@ export class Rewriter {
             this._flushTimer = null;
         }
         if (this._buffer.length === 0) return;
-        const batch = this._buffer;
+        const pending = this._buffer;
         this._buffer = [];
 
+        // One request per direction: a mixed Korean/English burst in two-way mode
+        // becomes two batches, each with an unambiguous "X → Y" prompt, instead of
+        // one batch where the model has to infer the direction line by line.
+        const groups = new Map();
+        for (const seg of pending) {
+            const key = `${seg.from}>${seg.to}`;
+            if (!groups.has(key)) groups.set(key, []);
+            groups.get(key).push(seg);
+        }
+        for (const group of groups.values()) {
+            for (let i = 0; i < group.length; i += this._cfg.batchSize) {
+                this._dispatch(group.slice(i, i + this._cfg.batchSize));
+            }
+        }
+    }
+
+    _dispatch(batch) {
         if (this._inflight >= this._cfg.concurrency) {
             this._waitingBatches.push(batch);
             // Cap the waiting room: drop oldest segments beyond the limit so a
@@ -159,37 +251,67 @@ export class Rewriter {
     async _run(batch) {
         this._inflight++;
         const gen = this._generation;
+        const cfg = this._cfg;
+        const dir = `${batch[0].from}>${batch[0].to}`;
         try {
+            // Context = the lines dispatched before this batch, in order. Taken
+            // from dispatch order rather than completion order, so concurrent
+            // batches can't shuffle the conversation the model is shown.
+            const before = this._history.slice(-CONTEXT_LINES).map(h => ({ src: h.src, dst: h.dst }));
+            const slots = batch.map(seg => {
+                const slot = { src: seg.text, dst: null };
+                this._history.push(slot);
+                return slot;
+            });
+            this._trimHistory();
+
             const payload = {};
             for (const seg of batch) payload[String(seg.id)] = seg.text;
-            const wantedKeys = Object.keys(payload);
 
-            let result = this._parseLoose(await this._call(JSON.stringify(payload)));
+            const emitted = new Set();
+            const emit = values => {
+                if (gen !== this._generation) return;
+                batch.forEach((seg, i) => {
+                    const key = String(seg.id);
+                    const text = values[key];
+                    if (text === undefined || emitted.has(key)) return;
+                    emitted.add(key);
+                    slots[i].dst = text;
+                    this._cache.set(this._sig, dir, seg.text, text);
+                    this.onRewrite?.(seg.id, text);
+                });
+            };
 
-            // Validate: response keys must cover the request keys. One corrective
-            // round (VideoCaptioner allows 3; realtime can't wait that long).
-            if (!this._covers(result, wantedKeys)) {
-                const missing = wantedKeys.filter(k => !(result && typeof result === 'object' && k in result));
-                const retryContent =
-                    `${JSON.stringify(payload)}\n\n` +
-                    `Your previous response was invalid or missed keys [${missing.join(', ')}]. ` +
-                    `Respond with ONLY a valid JSON object containing ALL ${wantedKeys.length} keys shown above.`;
-                result = this._parseLoose(await this._call(retryContent));
-            }
+            const { values, missing, error } = await runAgentLoop({
+                system: buildSystemPrompt({
+                    from: batch[0].from,
+                    to: batch[0].to,
+                    reflection: cfg.reflection,
+                    brief: this._brief,
+                    terms: cfg.terms,
+                    generalContext: cfg.generalContext,
+                    promptExtra: cfg.promptExtra,
+                    speech: true,
+                }),
+                userContent: buildUserContent(payload, { before }),
+                payload,
+                maxRounds: MAX_ROUNDS,
+                call: messages => callLLM(cfg, messages),
+                onPartial: emit,
+                shouldStop: () => gen !== this._generation,
+            });
 
             if (gen !== this._generation) return; // disabled while in flight
+            emit(values); // no-op unless onPartial missed the final round
+
+            // A transport error that produced nothing is a real failure and feeds
+            // the consecutive-error trip. Rethrow before marking, so the catch
+            // below owns the per-segment error reporting.
+            if (error && missing.length === batch.length) throw error;
 
             for (const seg of batch) {
-                const raw = result && typeof result === 'object' ? result[String(seg.id)] : null;
-                const text = this._normalizeValue(raw);
-                if (text) {
-                    this.onRewrite?.(seg.id, text);
-                    this._recentPairs.push({ src: seg.text, dst: text });
-                } else {
-                    this.onRewriteError?.(seg.id);
-                }
+                if (!emitted.has(String(seg.id))) this.onRewriteError?.(seg.id);
             }
-            while (this._recentPairs.length > ROLLING_PAIRS) this._recentPairs.shift();
             this._consecutiveErrors = 0;
         } catch (err) {
             if (gen !== this._generation) return;
@@ -205,123 +327,38 @@ export class Rewriter {
         }
     }
 
-    _call(userContent) {
-        return invoke('llm_rewrite', {
-            baseUrl: this._cfg.baseUrl,
-            apiKey: this._cfg.apiKey,
-            model: this._cfg.model,
-            systemPrompt: this._systemPrompt(),
-            userContent,
-        });
+    _trimHistory() {
+        while (this._history.length > HISTORY_CAP) this._history.shift();
     }
 
-    _systemPrompt() {
+    /**
+     * Feed the running conversation brief. VideoCaptioner can read the whole
+     * subtitle file up front; live audio can't, so the brief is rebuilt from
+     * what has been heard so far — once early, then occasionally as the
+     * conversation moves on. One cheap call every few minutes.
+     */
+    _recordForBrief(text) {
+        if (!this._cfg.autoContext) return;
+        this._briefLines.push(text);
+        while (this._briefLines.length > BRIEF_LINES_CAP) this._briefLines.shift();
+        if (this._briefInFlight || this._briefLines.length < this._nextBriefAt) return;
+
+        this._briefInFlight = true;
+        this._nextBriefAt = this._briefLines.length + BRIEF_EVERY;
+        const gen = this._generation;
         const cfg = this._cfg;
-        const langOf = code => LANG_NAMES[code] || code;
-
-        // Direction: one-way targets a fixed language; two-way flips each line
-        // toward the other language of the A/B pair (per-line detection is the
-        // model's job — language metadata per segment is not reliable enough).
-        let task;
-        if (cfg.translationType === 'two_way' && cfg.languageA && cfg.languageB) {
-            const a = langOf(cfg.languageA);
-            const b = langOf(cfg.languageB);
-            task = `You are a professional real-time interpreter for a bilingual ${a} ↔ ${b} conversation. ` +
-                `For each value of the JSON object you receive: if the text is in ${a}, translate it into ${b}; ` +
-                `if it is in ${b}, translate it into ${a}.`;
-        } else {
-            task = `You are a professional real-time interpreter. Translate each value of the JSON object you receive into ${langOf(cfg.targetLanguage)}.`;
-        }
-
-        const lines = [task];
-        if (cfg.reflection) {
-            // 3-stage single-call reflection (VideoCaptioner's reflect.md,
-            // condensed): draft → critique → natural rewrite, nested per key.
-            lines.push(
-                'For EACH key work in three stages and output all of them:\n' +
-                '1. "initial": your direct translation.\n' +
-                '2. "reflection": a one-sentence critique — what sounds literal, awkward, or machine-translated.\n' +
-                '3. "native": the improved translation a native speaker would actually say.\n' +
-                'Respond with ONLY a JSON object using EXACTLY the same keys as the input; each value is an object ' +
-                'with "initial", "reflection" and "native" — no extra text, no code fences.'
-            );
-            lines.push([
-                'Rules:',
-                '- One-to-one: never merge, split, drop, or add entries.',
-                '- Values are live speech transcripts: keep names, numbers and units accurate.',
-                '- If a value is unintelligible noise, return it unchanged as "native".',
-            ].join('\n'));
-        } else {
-            lines.push([
-                'Rules:',
-                '- Respond with ONLY a JSON object using EXACTLY the same keys as the input — no extra text, no code fences.',
-                '- One-to-one: never merge, split, drop, or add entries.',
-                '- Values are live speech transcripts: translate naturally and idiomatically; keep names, numbers and units accurate.',
-                '- If a value is unintelligible noise, return it unchanged.',
-            ].join('\n'));
-        }
-        if (cfg.terms.length > 0) {
-            const glossary = cfg.terms
-                .filter(t => t.source && t.target)
-                .map(t => `  "${t.source}" -> "${t.target}"`)
-                .join('\n');
-            if (glossary) lines.push('Glossary (always use these renderings):\n' + glossary);
-        }
-        if (cfg.generalContext.length > 0) {
-            const ctx = cfg.generalContext
-                .filter(g => g.key && g.value)
-                .map(g => `  ${g.key}: ${g.value}`)
-                .join('\n');
-            if (ctx) lines.push('Context about this conversation:\n' + ctx);
-        }
-        if (this._recentPairs.length > 0) {
-            const recent = this._recentPairs
-                .map(p => `  "${p.src}" -> "${p.dst}"`)
-                .join('\n');
-            lines.push('Recent lines already translated (stay consistent with them):\n' + recent);
-        }
-        if (cfg.promptExtra) {
-            lines.push('Additional instructions:\n' + cfg.promptExtra);
-        }
-        return lines.join('\n\n');
-    }
-
-    /**
-     * Tolerant JSON parse: models love ```json fences and stray prose. Extract
-     * the outermost {...} before parsing; returns null when hopeless.
-     */
-    _parseLoose(text) {
-        if (typeof text !== 'string') return null;
-        let t = text.trim();
-        const fence = t.match(/```(?:json)?\s*([\s\S]*?)```/);
-        if (fence) t = fence[1].trim();
-        const start = t.indexOf('{');
-        const end = t.lastIndexOf('}');
-        if (start === -1 || end <= start) return null;
-        try {
-            return JSON.parse(t.slice(start, end + 1));
-        } catch {
-            return null;
-        }
-    }
-
-    /**
-     * Usable translation out of one response value: plain string (standard) or
-     * the "native" field of a reflection object (falling back to "initial" when
-     * the model deemed its draft already natural and skipped the rewrite).
-     */
-    _normalizeValue(v) {
-        if (typeof v === 'string' && v.trim()) return v.trim();
-        if (v && typeof v === 'object') {
-            const cand = v.native ?? v.native_translation ?? v.initial ?? v.initial_translation;
-            if (typeof cand === 'string' && cand.trim()) return cand.trim();
-        }
-        return null;
-    }
-
-    _covers(result, keys) {
-        return result && typeof result === 'object' &&
-            keys.every(k => this._normalizeValue(result[k]) !== null);
+        // Fire-and-forget: batches keep flowing with the previous brief (or none)
+        // while this resolves. Never awaited on the transcription path.
+        buildBrief(this._briefLines.slice(), cfg)
+            .then(brief => {
+                if (gen !== this._generation || !brief) return;
+                this._brief = brief;
+                // The brief is part of what a translation depends on, so cache
+                // entries made before it must not be served after it.
+                this._cache.clear();
+                this._sig = settingsSignature(this._cfg, brief);
+            })
+            .finally(() => { this._briefInFlight = false; });
     }
 }
 

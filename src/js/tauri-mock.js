@@ -113,6 +113,21 @@ if (!window.__TAURI__ && location.port === '3111') {
                         return null;
                     case 'list_transcripts':
                         return [];
+                    // Rewrite: echo the payload back with the same keys so the
+                    // batch pipeline can be exercised without a real provider.
+                    case 'llm_chat': {
+                        const last = args?.messages?.[args.messages.length - 1]?.content || '';
+                        const m = last.match(/<subtitles>\s*([\s\S]*?)\s*<\/subtitles>/);
+                        if (!m) return 'mock brief';
+                        const payload = JSON.parse(m[1]);
+                        return JSON.stringify(
+                            Object.fromEntries(Object.entries(payload).map(([k, v]) => [k, `[mock] ${v}`]))
+                        );
+                    }
+                    case 'llm_test_connection':
+                        return 'OK';
+                    case 'llm_list_models':
+                        return ['gpt-4o-mini', 'mock-model'];
                     case 'check_update':
                         return null;
                     default:

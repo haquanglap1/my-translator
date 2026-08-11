@@ -45,6 +45,23 @@ pub struct Settings {
     pub show_original: bool,
     /// Translation mode: "soniox" | "local" | "openai"
     pub translation_mode: String,
+    /// Translation direction: "one_way" (→ target_language) | "two_way" (A ↔ B).
+    /// The Rewrite router reads this to decide which lines are already in the
+    /// target language and must be left alone, so it has to survive a restart.
+    #[serde(default = "default_translation_type")]
+    pub translation_type: String,
+    /// Two-way mode: first conversation language (ISO 639-1)
+    #[serde(default = "default_language_a")]
+    pub language_a: String,
+    /// Two-way mode: second conversation language (ISO 639-1)
+    #[serde(default = "default_language_b")]
+    pub language_b: String,
+    /// Soniox: restrict recognition to the configured language hints
+    #[serde(default)]
+    pub language_hints_strict: bool,
+    /// Soniox: max endpoint delay in ms before a segment is finalized
+    #[serde(default = "default_endpoint_delay")]
+    pub endpoint_delay: u32,
     /// Optional custom context for better transcription
     pub custom_context: Option<CustomContext>,
     /// ElevenLabs API key for TTS narration
@@ -122,6 +139,12 @@ pub struct Settings {
     /// Higher quality, slower and pricier; off by default for realtime.
     #[serde(default)]
     pub rewrite_reflection: bool,
+    /// Rewrite: build a running conversation brief (topic/tone/glossary) and feed
+    /// it to every batch — VideoCaptioner's global context, rebuilt periodically
+    /// because live audio has no transcript to read up front. One extra cheap
+    /// call every few minutes; on by default.
+    #[serde(default = "default_true")]
+    pub rewrite_auto_context: bool,
     /// Rewrite: max segments bundled into one LLM request (VideoCaptioner's
     /// batch_size, clamped smaller for realtime).
     #[serde(default = "default_rewrite_batch_size")]
@@ -156,6 +179,21 @@ fn default_rewrite_base_url() -> String {
 fn default_rewrite_model() -> String {
     "gpt-4o-mini".to_string()
 }
+fn default_true() -> bool {
+    true
+}
+fn default_translation_type() -> String {
+    "one_way".to_string()
+}
+fn default_language_a() -> String {
+    "ja".to_string()
+}
+fn default_language_b() -> String {
+    "vi".to_string()
+}
+fn default_endpoint_delay() -> u32 {
+    3000
+}
 fn default_rewrite_batch_size() -> u32 {
     5
 }
@@ -177,6 +215,11 @@ impl Default for Settings {
             max_lines: 5,
             show_original: true,
             translation_mode: "soniox".to_string(),
+            translation_type: default_translation_type(),
+            language_a: default_language_a(),
+            language_b: default_language_b(),
+            language_hints_strict: false,
+            endpoint_delay: default_endpoint_delay(),
             custom_context: None,
             elevenlabs_api_key: String::new(),
             tts_enabled: false,
@@ -207,6 +250,7 @@ impl Default for Settings {
             rewrite_model: default_rewrite_model(),
             rewrite_prompt: String::new(),
             rewrite_reflection: false,
+            rewrite_auto_context: true,
             rewrite_batch_size: default_rewrite_batch_size(),
             rewrite_concurrency: default_rewrite_concurrency(),
             rewrite_configs: Default::default(),

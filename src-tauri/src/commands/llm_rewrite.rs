@@ -129,26 +129,46 @@ async fn chat_completion(
         .ok_or_else(|| "LLM response has no choices[0].message.content".to_string())
 }
 
-/// Translate/rewrite one user payload. Returns the raw assistant message content;
-/// the frontend owns prompt construction and JSON parsing of the result.
+/// One turn of an OpenAI-style conversation.
+#[derive(serde::Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+/// Run one chat completion over a full message list. Returns the raw assistant
+/// message content; the frontend owns prompt construction and JSON parsing.
+///
+/// The whole conversation crosses the bridge (not just system+user) because the
+/// batch translator runs VideoCaptioner's agent loop: when a reply misses keys,
+/// the model's own broken answer is replayed back as an `assistant` turn next to
+/// the correction request, which fixes it far more reliably than re-asking cold.
 #[tauri::command]
-pub async fn llm_rewrite(
+pub async fn llm_chat(
     base_url: String,
     api_key: String,
     model: String,
-    system_prompt: String,
-    user_content: String,
+    messages: Vec<ChatMessage>,
+    temperature: Option<f64>,
 ) -> Result<String, String> {
-    if user_content.trim().is_empty() {
+    if messages.iter().all(|m| m.content.trim().is_empty()) {
         return Err("Empty content".into());
     }
-    let messages = serde_json::json!([
-        { "role": "system", "content": system_prompt },
-        { "role": "user", "content": user_content },
-    ]);
-    // Low temperature: translation wants stability, and unlike batch tools there
-    // is no reflection pass to smooth variance out.
-    chat_completion(&base_url, &api_key, &model, messages, 0.3).await
+    let payload = serde_json::Value::Array(
+        messages
+            .iter()
+            .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
+            .collect(),
+    );
+    // Low temperature by default: translation wants stability over variety.
+    chat_completion(
+        &base_url,
+        &api_key,
+        &model,
+        payload,
+        temperature.unwrap_or(0.3),
+    )
+    .await
 }
 
 /// Settings "Test" button: one minimal round-trip that validates base URL, key,

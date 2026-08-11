@@ -621,6 +621,12 @@ class App {
             this.transcriptUI.addRewrite(segId, text);
             sessionStore.updateSegmentRewrite(segId, text);
         };
+        // Line already in the target language: it IS the output, so it fills the
+        // rewrite column and the ✨ export without ever reaching the LLM.
+        rewriter.onSkip = (segId, text) => {
+            this.transcriptUI.addRewrite(segId, text, 'skipped');
+            sessionStore.updateSegmentRewrite(segId, text);
+        };
         rewriter.onRewriteError = (segId) => {
             this.transcriptUI.markRewriteError(segId);
         };
@@ -635,18 +641,19 @@ class App {
         this._sonioxOriginalQueue = [];
         sonioxClient.onOriginal = (text, speaker, language) => {
             const segId = this.transcriptUI.addOriginal(text, speaker, language);
-            // Carry the UI segment id with the queued source so the stored
-            // segment can receive its rewrite later (results attach by id).
-            this._sonioxOriginalQueue.push({ text, segId });
+            // Carry the UI segment id and detected language with the queued
+            // source: the id lets the rewrite attach later (results arrive out of
+            // order), the language decides whether it needs one at all.
+            this._sonioxOriginalQueue.push({ text, segId, language });
             if (this.rewriteEnabled) {
-                rewriter.push(segId, text);
+                rewriter.push(segId, text, language);
             }
         };
 
         sonioxClient.onTranslation = (text) => {
             this.transcriptUI.addTranslation(text);
             const item = this._sonioxOriginalQueue.shift();
-            sessionStore.addSegment(item?.text || '', text, item?.segId ?? null);
+            sessionStore.addSegment(item?.text || '', text, item?.segId ?? null, item?.language ?? null);
             this._speakIfEnabled(text);
         };
 
@@ -886,6 +893,8 @@ class App {
         if (rwPrompt) rwPrompt.value = s.rewrite_prompt || '';
         const rwReflect = document.getElementById('check-rewrite-reflection');
         if (rwReflect) rwReflect.checked = !!s.rewrite_reflection;
+        const rwAutoCtx = document.getElementById('check-rewrite-auto-context');
+        if (rwAutoCtx) rwAutoCtx.checked = s.rewrite_auto_context !== false;
         const rwBatch = document.getElementById('range-rewrite-batch');
         if (rwBatch) rwBatch.value = s.rewrite_batch_size || 5;
         const rwBatchVal = document.getElementById('rewrite-batch-value');
@@ -1082,6 +1091,7 @@ class App {
         settings.rewrite_configs = this._rewriteConfigs || {};
         settings.rewrite_prompt = document.getElementById('input-rewrite-prompt')?.value.trim() || '';
         settings.rewrite_reflection = document.getElementById('check-rewrite-reflection')?.checked || false;
+        settings.rewrite_auto_context = document.getElementById('check-rewrite-auto-context')?.checked ?? true;
         settings.rewrite_batch_size = parseInt(document.getElementById('range-rewrite-batch')?.value || 5);
         settings.rewrite_concurrency = parseInt(document.getElementById('range-rewrite-concurrency')?.value || 3);
 
@@ -1683,6 +1693,7 @@ class App {
             languageB: settings.language_b,
             batchSize: settings.rewrite_batch_size,
             concurrency: settings.rewrite_concurrency,
+            autoContext: settings.rewrite_auto_context !== false,
         });
         this._setRewriteEnabled(true);
         const mode = settings.rewrite_reflection ? ' · reflection' : '';
@@ -3125,6 +3136,11 @@ class App {
         // writes a new file. Resetting sessionStartTime forces start() to
         // re-stamp the metadata block with the current language pair.
         this.sessionStartTime = null;
+        // A new session is a new conversation: drop the rewriter's context brief,
+        // line history and repeat cache so they can't bleed across meetings. The
+        // toolbar toggle itself stays as the user left it.
+        rewriter.reset();
+        if (this.rewriteEnabled) rewriter.enable();
         const settings = settingsManager.get();
         sessionStore.init({
             engine: settings.translation_mode || 'soniox',
@@ -3521,6 +3537,9 @@ class App {
                 apiKey,
                 model: settings.rewrite_model,
                 targetLanguage: cur.targetLang || settings.target_language,
+                translationType: settings.translation_type || 'one_way',
+                languageA: settings.language_a,
+                languageB: settings.language_b,
                 terms: settings.custom_context?.translation_terms || [],
                 generalContext: settings.custom_context?.general || [],
                 promptExtra: settings.rewrite_prompt,
@@ -3532,14 +3551,16 @@ class App {
                     ? '⏳ Đang phân tích ngữ cảnh…'
                     : `⏳ ${done}/${total} — bấm để hủy`;
             });
+            // Skipped = already in the target language, kept as-is (never sent).
+            const skip = res.skipped > 0 ? ` · ${res.skipped} câu đã đúng ngôn ngữ đích, giữ nguyên` : '';
             if (res.total === 0) {
                 this._showToast('Phiên này không có bản gốc để dịch lại', 'error');
             } else if (res.cancelled) {
-                this._showToast(`Đã hủy — giữ lại ${res.ok}/${res.total} câu đã dịch`, 'success');
+                this._showToast(`Đã hủy — giữ lại ${res.ok}/${res.total} câu đã dịch${skip}`, 'success');
             } else if (res.failed > 0) {
-                this._showToast(`Dịch xong ${res.ok}/${res.total} câu (${res.failed} câu lỗi, giữ bản Soniox)`, 'success');
+                this._showToast(`Dịch xong ${res.ok}/${res.total} câu (${res.failed} câu lỗi, giữ bản Soniox)${skip}`, 'success');
             } else {
-                this._showToast(`✨ Dịch lại xong ${res.ok}/${res.total} câu`, 'success');
+                this._showToast(`✨ Dịch lại xong ${res.ok}/${res.total} câu${skip}`, 'success');
             }
             // Reload the viewer: refreshed .md + ✨ export buttons appear.
             await this._openSession(cur.id);

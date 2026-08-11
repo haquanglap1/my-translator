@@ -86,7 +86,13 @@ export class SessionStore {
         };
     }
 
-    addSegment(src, tgt, segId = null) {
+    /**
+     * `lang` is the engine's detected language for the source text. It is stored
+     * so an offline re-translation can tell which lines are already in the target
+     * language and leave them alone; segments saved before this existed simply
+     * carry no tag and get translated as usual.
+     */
+    addSegment(src, tgt, segId = null, lang = null) {
         if (!this.currentChunk) {
             this.beginChunk();
         }
@@ -95,6 +101,7 @@ export class SessionStore {
             src: src || '',
             tgt: tgt || '',
         };
+        if (lang) seg.lang = lang;
         if (segId != null) {
             const early = this._pendingRewrites.get(segId);
             if (early) {

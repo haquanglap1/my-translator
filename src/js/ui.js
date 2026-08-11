@@ -115,16 +115,16 @@ export class TranscriptUI {
      * arrive out of order). Segments already trimmed off-screen only update
      * sessionLog.
      */
-    addRewrite(segmentId, text) {
+    addRewrite(segmentId, text, status = 'done') {
         const seg = this.segments.find(s => s.id === segmentId);
         if (seg) {
             seg.rewrite = text;
-            seg.rewriteStatus = 'done';
+            seg.rewriteStatus = status;
         }
         const logSeg = this.sessionLog.find(s => s.id === segmentId);
         if (logSeg) {
             logSeg.rewrite = text;
-            logSeg.rewriteStatus = 'done';
+            logSeg.rewriteStatus = status;
         }
         if (seg) this._render();
     }
@@ -466,60 +466,67 @@ export class TranscriptUI {
     }
 
     /**
-     * Rewrite view: two aligned translation columns. Rows are one segment each,
-     * so trimming can never desynchronize the pair. The Soniox source ASR
-     * provisional renders dim at the bottom of the left column for liveness.
+     * Rewrite view: the Soniox translation and its AI rewrite for ONE segment
+     * share one grid row, so they stay level however differently the two texts
+     * wrap — two independent columns drift apart the moment one side takes an
+     * extra line. Speaker and language headers span the full width, matching how
+     * the single/dual Soniox views present them. The Soniox source ASR
+     * provisional renders dim in the left column for liveness.
      */
     _renderRewrite() {
-        const oldLeft = this.contentEl.querySelector('.panel-source');
-        const oldRight = this.contentEl.querySelector('.panel-translation');
-        const leftScroll = oldLeft ? this._getScrollState(oldLeft) : { nearBottom: true, scrollTop: 0 };
-        const rightScroll = oldRight ? this._getScrollState(oldRight) : { nearBottom: true, scrollTop: 0 };
+        const oldFlow = this.contentEl.querySelector('.rewrite-flow');
+        const scroll = oldFlow ? this._getScrollState(oldFlow) : { nearBottom: true, scrollTop: 0 };
 
-        let leftHtml = '';
-        let rightHtml = '';
+        let html = '';
         let lastSpeaker = null;
+        let lastLang = null;
 
         for (const seg of this.segments) {
-            let speakerHtml = '';
+            let meta = '';
             if (seg.speaker && seg.speaker !== lastSpeaker) {
-                speakerHtml = `<div class="speaker-label">Speaker ${this._esc(seg.speaker)}:</div>`;
+                meta += `<span class="speaker-label rw-inline">Speaker ${this._esc(seg.speaker)}:</span>`;
                 lastSpeaker = seg.speaker;
             }
-            leftHtml += speakerHtml;
-            rightHtml += speakerHtml ? '<div class="speaker-label">&nbsp;</div>' : '';
+            if (seg.language && seg.language !== lastLang) {
+                meta += `<span class="lang-badge">${this._langEmoji(seg.language)}</span>`;
+                lastLang = seg.language;
+            }
+            if (meta) html += `<div class="rw-meta">${meta}</div>`;
 
             // Left: Soniox translation (or pending dots while it lags the source)
-            if (seg.status === 'translated' && seg.translation) {
-                leftHtml += `<div class="seg-text">${this._esc(seg.translation)}</div>`;
+            const confClass = (seg.confidence !== null && seg.confidence < 0.7) ? ' low-confidence' : '';
+            const left = (seg.status === 'translated' && seg.translation)
+                ? `<div class="rw-cell rw-left${confClass}">${this._esc(seg.translation)}</div>`
+                : `<div class="rw-cell rw-left pending">...</div>`;
+
+            // Right: LLM rewrite keyed to the same segment. 'skipped' = the line
+            // was already in the target language, so it stands as its own output.
+            let right;
+            if ((seg.rewriteStatus === 'done' || seg.rewriteStatus === 'skipped') && seg.rewrite) {
+                const hint = seg.rewriteStatus === 'skipped'
+                    ? ' title="Đã đúng ngôn ngữ đích — giữ nguyên, không gửi cho AI"'
+                    : '';
+                right = `<div class="rw-cell rw-right"${hint}>${this._esc(seg.rewrite)}</div>`;
+            } else if (seg.rewriteStatus === 'error') {
+                right = `<div class="rw-cell rw-right rw-error" title="Dịch lại thất bại">⚠</div>`;
             } else {
-                leftHtml += `<div class="seg-text pending">...</div>`;
+                right = `<div class="rw-cell rw-right pending">…</div>`;
             }
 
-            // Right: LLM rewrite keyed to the same segment
-            if (seg.rewriteStatus === 'done' && seg.rewrite) {
-                rightHtml += `<div class="seg-text">${this._esc(seg.rewrite)}</div>`;
-            } else if (seg.rewriteStatus === 'error') {
-                rightHtml += `<div class="seg-text pending">⚠</div>`;
-            } else {
-                rightHtml += `<div class="seg-text pending">…</div>`;
-            }
+            html += `<div class="rw-row">${left}${right}</div>`;
         }
 
         if (this.provisionalText) {
-            leftHtml += `<div class="seg-text pending">${this._esc(this.provisionalText)}</div>`;
-            rightHtml += `<div class="seg-text pending">&nbsp;</div>`;
+            html += '<div class="rw-row">' +
+                `<div class="rw-cell rw-left pending">${this._esc(this.provisionalText)}</div>` +
+                '<div class="rw-cell rw-right"></div>' +
+                '</div>';
         }
 
-        this.contentEl.innerHTML = `
-            <div class="panel-source">${leftHtml}</div>
-            <div class="panel-translation">${rightHtml}</div>
-        `;
-
-        const newLeft = this.contentEl.querySelector('.panel-source');
-        const newRight = this.contentEl.querySelector('.panel-translation');
-        if (newLeft) this._restoreScrollState(newLeft, leftScroll);
-        if (newRight) this._restoreScrollState(newRight, rightScroll);
+        // One scroller instead of two: the columns can no longer scroll apart.
+        this.contentEl.innerHTML = `<div class="rewrite-flow">${html}</div>`;
+        const flow = this.contentEl.querySelector('.rewrite-flow');
+        if (flow) this._restoreScrollState(flow, scroll);
     }
 
     _renderSingle() {

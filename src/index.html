@@ -468,6 +468,13 @@
             </div>
           </div>
           <p class="hint">Batch to hơn = ít request, rẻ hơn nhưng câu đầu chờ lâu hơn. Nhiều luồng = dịch song song khi nói nhanh (giống VideoCaptioner). Đổi giá trị xong tắt/bật lại nút AI để áp dụng.</p>
+          <p class="hint">Câu đã đúng ngôn ngữ đích sẽ <strong>không gửi cho AI và không dịch lại</strong> — giữ nguyên văn, đỡ tốn thời gian lẫn token.</p>
+          <div style="margin-bottom: 8px;">
+            <label class="hint" style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <input type="checkbox" id="check-rewrite-auto-context" checked />
+              Tự tóm tắt ngữ cảnh phiên (chủ đề, giọng điệu, thuật ngữ) và gửi kèm mỗi batch — dịch đúng ngữ cảnh hơn
+            </label>
+          </div>
           <div style="margin-bottom: 8px;">
             <label class="hint" style="display:flex;align-items:center;gap:6px;cursor:pointer;">
               <input type="checkbox" id="check-rewrite-reflection" />

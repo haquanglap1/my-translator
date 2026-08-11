@@ -719,6 +719,84 @@ body {
   display: none;
 }
 
+/* ─── Rewrite View (Soniox | AI, row-aligned) ─────── */
+/* Rewrite mode reuses .dual-view on the overlay, so .transcript-flow is already
+   a full-height flex row; this single child fills it and owns the scrolling. */
+.rewrite-flow {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  overflow-y: auto;
+  padding: 0 12px;
+  /* Continuous column divider. A border on the left cell would break up at
+     every row gap, so the rule is painted once on the scroller instead. */
+  background: linear-gradient(
+    to right,
+    transparent calc(50% - 0.5px),
+    rgba(255, 255, 255, 0.08) calc(50% - 0.5px),
+    rgba(255, 255, 255, 0.08) calc(50% + 0.5px),
+    transparent calc(50% + 0.5px)
+  );
+}
+
+.rewrite-flow::-webkit-scrollbar {
+  width: 3px;
+}
+
+.rewrite-flow::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.1);
+  border-radius: 2px;
+}
+
+/* One grid row per segment — the Soniox line and its AI rewrite share the row,
+   so an extra wrapped line on either side cannot shift the other column. */
+.rw-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  column-gap: 24px;
+  margin-bottom: 6px;
+}
+
+.rw-cell {
+  line-height: 1.5;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.rw-left {
+  color: rgba(255, 255, 255, 0.5);
+}
+
+.rw-right {
+  color: var(--transcript-font-color, var(--text-primary));
+  font-weight: 400;
+}
+
+.rw-cell.pending {
+  color: rgba(255, 255, 255, 0.3);
+  font-style: italic;
+}
+
+.rw-cell.rw-error {
+  color: var(--warning);
+  opacity: 0.7;
+}
+
+/* Speaker + language header spans both columns, as in the single/dual views. */
+.rw-meta {
+  margin-top: 12px;
+  margin-bottom: 2px;
+}
+
+.rw-meta:first-child {
+  margin-top: 0;
+}
+
+.speaker-label.rw-inline {
+  display: inline-block;
+  margin: 0 6px 0 0;
+}
+
 /* Translated text — primary white */
 .seg-translated {
   display: block;
