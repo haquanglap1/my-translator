@@ -39,6 +39,9 @@ export class TranscriptUI {
         // can collide for back-to-back finals.
         this._segIdCounter = 0;
         this.rewriteMode = false;
+        // First segment id the rewriter is responsible for. Segments below it
+        // predate the toggle and are shown as out of scope, not as pending.
+        this.rewriteFromId = 0;
     }
 
     get provider() {
@@ -88,6 +91,9 @@ export class TranscriptUI {
             createdAt: Date.now(),
             rewrite: null,
             rewriteStatus: this.rewriteMode ? 'pending' : null,
+            // Set once the rewriter reports which sentence span this segment
+            // belongs to; until then it renders as a row of its own.
+            rewriteHead: null,
         };
         this.segments.push(seg);
         // Also push a separate copy to sessionLog (never trimmed)
@@ -102,6 +108,7 @@ export class TranscriptUI {
             createdAt: seg.createdAt,
             rewrite: null,
             rewriteStatus: seg.rewriteStatus,
+            rewriteHead: null,
         });
         if (speaker) this.currentSpeaker = speaker;
         if (language) this.currentLanguage = language;
@@ -111,38 +118,61 @@ export class TranscriptUI {
     }
 
     /**
-     * Attach the LLM re-translation to its segment (matched by id — results can
-     * arrive out of order). Segments already trimmed off-screen only update
-     * sessionLog.
+     * Attach one LLM re-translation to the segments it covers.
+     *
+     * `ids` is a span: the rewriter translates whole sentences, and Soniox
+     * usually delivers a sentence as several segments. The text goes on the
+     * first of them, the rest are marked as its continuation, and the rewrite
+     * view draws the whole span as a single row. Matching is by id, never by
+     * arrival order. Segments already trimmed off-screen only update sessionLog.
      */
-    addRewrite(segmentId, text, status = 'done') {
-        const seg = this.segments.find(s => s.id === segmentId);
-        if (seg) {
-            seg.rewrite = text;
-            seg.rewriteStatus = status;
+    addRewrite(ids, text, status = 'done') {
+        const span = Array.isArray(ids) ? ids : [ids];
+        if (span.length === 0) return;
+        let visible = false;
+        for (const list of [this.segments, this.sessionLog]) {
+            span.forEach((id, i) => {
+                const seg = list.find(s => s.id === id);
+                if (!seg) return;
+                seg.rewriteStatus = status;
+                seg.rewriteHead = span[0];
+                if (i === 0) seg.rewrite = text;
+                if (list === this.segments) visible = true;
+            });
         }
-        const logSeg = this.sessionLog.find(s => s.id === segmentId);
-        if (logSeg) {
-            logSeg.rewrite = text;
-            logSeg.rewriteStatus = status;
-        }
-        if (seg) this._render();
+        if (visible) this._render();
     }
 
-    markRewriteError(segmentId) {
-        const seg = this.segments.find(s => s.id === segmentId);
-        if (seg) seg.rewriteStatus = 'error';
-        const logSeg = this.sessionLog.find(s => s.id === segmentId);
-        if (logSeg) logSeg.rewriteStatus = 'error';
-        if (seg) this._render();
+    markRewriteError(ids) {
+        const span = Array.isArray(ids) ? ids : [ids];
+        let visible = false;
+        for (const list of [this.segments, this.sessionLog]) {
+            for (const id of span) {
+                const seg = list.find(s => s.id === id);
+                if (!seg) continue;
+                seg.rewriteStatus = 'error';
+                seg.rewriteHead = span[0];
+                if (list === this.segments) visible = true;
+            }
+        }
+        if (visible) this._render();
     }
 
     /**
      * Toggle the rewrite view: two aligned columns — left Soniox translation,
      * right LLM re-translation. Overrides single/dual while on.
+     *
+     * Turning it on mid-session sets a watermark. Everything already on screen
+     * was spoken before the rewriter was running and is deliberately NOT sent
+     * for re-translation, so those rows draw with an empty right column instead
+     * of a spinner — "not requested" must not look like "still working".
      */
     setRewriteMode(on) {
+        const wasOn = this.rewriteMode;
         this.rewriteMode = !!on;
+        if (this.rewriteMode && !wasOn) {
+            this.rewriteFromId = this._segIdCounter + 1;
+        }
         this._updateOverlayClass();
         this._render();
     }
@@ -420,6 +450,9 @@ export class TranscriptUI {
         this.currentLanguage = null;
         this.lastConfidence = null;
         this.contentEl = null;
+        // Nothing is on screen any more, so nothing is out of the rewriter's
+        // scope: whatever arrives next is new material it will handle.
+        this.rewriteFromId = this.rewriteMode ? this._segIdCounter + 1 : 0;
     }
 
     /**
@@ -466,12 +499,35 @@ export class TranscriptUI {
     }
 
     /**
-     * Rewrite view: the Soniox translation and its AI rewrite for ONE segment
-     * share one grid row, so they stay level however differently the two texts
-     * wrap — two independent columns drift apart the moment one side takes an
-     * extra line. Speaker and language headers span the full width, matching how
-     * the single/dual Soniox views present them. The Soniox source ASR
-     * provisional renders dim in the left column for liveness.
+     * Group consecutive segments that the rewriter translated as ONE sentence.
+     * `rewriteHead` is the id of the span's first segment, so a run of segments
+     * sharing it is a run that produced a single translation. Segments with no
+     * head stand alone.
+     */
+    _rewriteRows() {
+        const rows = [];
+        for (const seg of this.segments) {
+            const prev = rows[rows.length - 1];
+            if (prev && seg.rewriteHead != null && prev.head === seg.rewriteHead) {
+                prev.segs.push(seg);
+            } else {
+                rows.push({ head: seg.rewriteHead ?? null, segs: [seg] });
+            }
+        }
+        return rows;
+    }
+
+    /**
+     * Rewrite view: the Soniox translation and its AI rewrite share one grid row,
+     * so they stay level however differently the two texts wrap — two independent
+     * columns drift apart the moment one side takes an extra line.
+     *
+     * A row is one REWRITE UNIT, not one Soniox segment: Soniox finalizes a
+     * sentence in several fragments but the LLM translates the sentence whole, so
+     * the fragments of one sentence are joined into a single left cell facing the
+     * single translation that covers them. Speaker and language headers span the
+     * full width, matching how the single/dual Soniox views present them. The
+     * Soniox source ASR provisional renders dim in the left column for liveness.
      */
     _renderRewrite() {
         const oldFlow = this.contentEl.querySelector('.rewrite-flow');
@@ -480,8 +536,11 @@ export class TranscriptUI {
         let html = '';
         let lastSpeaker = null;
         let lastLang = null;
+        let markerDrawn = false;
 
-        for (const seg of this.segments) {
+        for (const row of this._rewriteRows()) {
+            const seg = row.segs[0];
+
             let meta = '';
             if (seg.speaker && seg.speaker !== lastSpeaker) {
                 meta += `<span class="speaker-label rw-inline">Speaker ${this._esc(seg.speaker)}:</span>`;
@@ -493,14 +552,29 @@ export class TranscriptUI {
             }
             if (meta) html += `<div class="rw-meta">${meta}</div>`;
 
-            // Left: Soniox translation (or pending dots while it lags the source)
-            const confClass = (seg.confidence !== null && seg.confidence < 0.7) ? ' low-confidence' : '';
-            const left = (seg.status === 'translated' && seg.translation)
-                ? `<div class="rw-cell rw-left${confClass}">${this._esc(seg.translation)}</div>`
+            // Where the rewriter took over. Only drawn when there is actually
+            // something above it, so a session started with rewrite already on
+            // gets no stray marker.
+            const inScope = seg.id >= this.rewriteFromId;
+            if (inScope && !markerDrawn && html) {
+                html += '<div class="rw-mark">▲ AI dịch lại từ đây — các đoạn trước giữ nguyên</div>';
+            }
+            if (inScope) markerDrawn = true;
+
+            // Left: every Soniox translation this unit covers (or pending dots
+            // while the translation still lags its source).
+            const translated = row.segs.filter(s => s.status === 'translated' && s.translation);
+            const worstConf = row.segs.reduce(
+                (lo, s) => (s.confidence !== null && (lo === null || s.confidence < lo) ? s.confidence : lo),
+                null
+            );
+            const confClass = (worstConf !== null && worstConf < 0.7) ? ' low-confidence' : '';
+            const left = translated.length > 0
+                ? `<div class="rw-cell rw-left${confClass}">${this._esc(translated.map(s => s.translation).join(' ').replace(/\s+/g, ' ').trim())}</div>`
                 : `<div class="rw-cell rw-left pending">...</div>`;
 
-            // Right: LLM rewrite keyed to the same segment. 'skipped' = the line
-            // was already in the target language, so it stands as its own output.
+            // Right: the LLM rewrite for this unit. 'skipped' = it was already in
+            // the target language, so it stands as its own output.
             let right;
             if ((seg.rewriteStatus === 'done' || seg.rewriteStatus === 'skipped') && seg.rewrite) {
                 const hint = seg.rewriteStatus === 'skipped'
@@ -509,6 +583,14 @@ export class TranscriptUI {
                 right = `<div class="rw-cell rw-right"${hint}>${this._esc(seg.rewrite)}</div>`;
             } else if (seg.rewriteStatus === 'error') {
                 right = `<div class="rw-cell rw-right rw-error" title="Dịch lại thất bại">⚠</div>`;
+            } else if (!inScope) {
+                // Spoken before the toggle: never queued, so never pending.
+                right = '<div class="rw-cell rw-right rw-out" title="Nói trước khi bật Rewrite — không gửi cho AI"></div>';
+            } else if (seg.rewriteHead != null && seg.rewriteHead !== seg.id) {
+                // Continuation whose head has been trimmed off the top of the
+                // view. Its translation exists, just not on screen — it is
+                // covered, so it must not sit here spinning forever.
+                right = '<div class="rw-cell rw-right rw-out"></div>';
             } else {
                 right = `<div class="rw-cell rw-right pending">…</div>`;
             }

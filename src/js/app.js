@@ -17,6 +17,7 @@ import { audioPlayer, readAudioPlayer } from './audio-player.js';
 import { Reader } from './reader.js';
 import { updater } from './updater.js';
 import { rewriter } from './rewriter.js';
+import { resolveLang } from './rewrite-core.js';
 import { sessionRewriter } from './session-rewriter.js';
 import { sessionStore } from './session-store.js';
 import { QWEN_LANGS } from './qwen-langs.js';
@@ -40,6 +41,11 @@ const REWRITE_PRESETS = {
     lmstudio: { baseUrl: 'http://localhost:1234/v1', model: '', key: 'lm-studio' },
     custom: { baseUrl: '', model: '' },
 };
+
+// How long Stop waits for the rewriter's last in-flight sentences before saving.
+// One batch is a round-trip or two, so this covers the normal case without
+// letting a slow or hung provider hold the Stop button.
+const REWRITE_DRAIN_MS = 5000;
 
 // Static fallback for Microsoft v2 voices when the live list endpoint is unreachable.
 const MS_VOICE_FALLBACK = [
@@ -617,18 +623,20 @@ class App {
         });
 
         // Rewrite results attach by segment id — order of arrival is irrelevant.
-        rewriter.onRewrite = (segId, text) => {
-            this.transcriptUI.addRewrite(segId, text);
-            sessionStore.updateSegmentRewrite(segId, text);
+        // `ids` is the span of segments the translated sentence was assembled
+        // from; the UI draws them as one row and the store records the text once.
+        rewriter.onRewrite = (ids, text) => {
+            this.transcriptUI.addRewrite(ids, text);
+            sessionStore.updateSegmentRewrite(ids, text);
         };
-        // Line already in the target language: it IS the output, so it fills the
-        // rewrite column and the ✨ export without ever reaching the LLM.
-        rewriter.onSkip = (segId, text) => {
-            this.transcriptUI.addRewrite(segId, text, 'skipped');
-            sessionStore.updateSegmentRewrite(segId, text);
+        // Sentence already in the target language: it IS the output, so it fills
+        // the rewrite column and the ✨ export without ever reaching the LLM.
+        rewriter.onSkip = (ids, text) => {
+            this.transcriptUI.addRewrite(ids, text, 'skipped');
+            sessionStore.updateSegmentRewrite(ids, text);
         };
-        rewriter.onRewriteError = (segId) => {
-            this.transcriptUI.markRewriteError(segId);
+        rewriter.onRewriteError = (ids) => {
+            this.transcriptUI.markRewriteError(ids);
         };
         rewriter.onFatal = (msg) => {
             this._setRewriteEnabled(false);
@@ -646,14 +654,18 @@ class App {
             // order), the language decides whether it needs one at all.
             this._sonioxOriginalQueue.push({ text, segId, language });
             if (this.rewriteEnabled) {
-                rewriter.push(segId, text, language);
+                rewriter.push(segId, text, language, speaker);
             }
         };
 
         sonioxClient.onTranslation = (text) => {
             this.transcriptUI.addTranslation(text);
             const item = this._sonioxOriginalQueue.shift();
-            sessionStore.addSegment(item?.text || '', text, item?.segId ?? null, item?.language ?? null);
+            // Soniox leaves `language` unset on most frames, so fall back to
+            // reading it off the text — a saved session without language tags
+            // can't tell an offline re-translation which lines to leave alone.
+            const lang = resolveLang(item?.language, item?.text || '');
+            sessionStore.addSegment(item?.text || '', text, item?.segId ?? null, lang || null);
             this._speakIfEnabled(text);
         };
 
@@ -3046,6 +3058,11 @@ class App {
         this._updateStartButton();
         this._setEnginePillLocked(false);
 
+        // The last utterance may be sitting in the sentence buffer waiting for a
+        // continuation that will never come now that audio has stopped. Close it
+        // and dispatch before tearing anything down.
+        if (this.rewriteEnabled) rewriter.flushPending();
+
         // Stop audio capture
         try {
             await invoke('stop_capture');
@@ -3119,6 +3136,18 @@ class App {
     // transcript on screen. Never wipes in-memory data on a failed save.
     async stopSession() {
         if (this.isRunning) await this.pause();
+
+        // pause() closed the last sentence and dispatched it. Give those final
+        // requests a bounded moment to come back before the session is written,
+        // otherwise the tail of a meeting is saved with only the Soniox
+        // translation. Capped so a wedged provider can never hold Stop.
+        if (this.rewriteEnabled && rewriter.pendingCount > 0) {
+            this._showToast('⏳ Đang chờ AI dịch nốt các câu cuối…', 'success');
+            const drained = await rewriter.waitIdle(REWRITE_DRAIN_MS);
+            if (!drained) {
+                console.warn('[App] Rewrite drain timed out —', rewriter.pendingCount, 'sentence(s) keep the Soniox translation');
+            }
+        }
 
         if (sessionStore.isEmpty()) {
             this._showToast('Nothing to save', 'success');

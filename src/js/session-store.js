@@ -105,7 +105,7 @@ export class SessionStore {
         if (segId != null) {
             const early = this._pendingRewrites.get(segId);
             if (early) {
-                seg.rw = early;
+                this._writeRewrite(seg, early);
                 this._pendingRewrites.delete(segId);
             }
             this._segById.set(segId, seg);
@@ -116,19 +116,44 @@ export class SessionStore {
     }
 
     /**
-     * Attach the LLM re-translation (Rewrite) to its segment by UI segment id.
+     * Attach one LLM re-translation to the segments it covers, by UI segment id.
+     *
+     * A rewrite unit is a whole SENTENCE, which Soniox usually delivers as
+     * several fragments — so `ids` is a span. The translation is written to the
+     * first segment and the rest are flagged `rwc` (rewrite-continuation): they
+     * are covered, but they have no text of their own. Exports use that flag to
+     * emit the sentence once instead of repeating it, or following it with the
+     * Soniox translation of the same words.
+     *
      * Arrivals for segments not stored yet are parked until addSegment claims
      * them; the park is cleared per chunk so dropped segments can't pile up.
      */
-    updateSegmentRewrite(segId, text) {
-        if (segId == null || !text) return;
+    updateSegmentRewrite(ids, text) {
+        const span = Array.isArray(ids) ? ids : [ids];
+        if (span.length === 0 || !text) return;
+        this._attachRewrite(span[0], { text, cont: false });
+        for (let i = 1; i < span.length; i++) {
+            this._attachRewrite(span[i], { text: null, cont: true });
+        }
+    }
+
+    _attachRewrite(segId, value) {
+        if (segId == null) return;
         const seg = this._segById.get(segId);
         if (seg) {
-            seg.rw = text;
+            this._writeRewrite(seg, value);
             this._mutations++;
             this._scheduleAutosave();
         } else {
-            this._pendingRewrites.set(segId, text);
+            this._pendingRewrites.set(segId, value);
+        }
+    }
+
+    _writeRewrite(seg, value) {
+        if (value.cont) {
+            seg.rwc = true;
+        } else {
+            seg.rw = value.text;
         }
     }
 

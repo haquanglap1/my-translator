@@ -45,6 +45,81 @@ export function sameLang(a, b) {
     return !!x && x === y;
 }
 
+// ─── Local language detection ────────────────────────────────────────────────
+
+/**
+ * Scripts that identify a language on sight. Order matters: Japanese text is
+ * full of kanji and Korean text can contain hanja, so kana and hangul are
+ * tested before the shared Han block — otherwise both would come out as "zh".
+ */
+const SCRIPT_RANGES = [
+    ['ko', /[가-힯ᄀ-ᇿ㄰-㆏]/g],
+    ['ja', /[぀-ゟ゠-ヿ]/g],
+    ['th', /[฀-๿]/g],
+    ['ru', /[Ѐ-ӿ]/g],
+    ['zh', /[一-鿿㐀-䶿]/g],
+];
+
+/** Letters written with the Latin alphabet, including every Vietnamese form.
+ *  Spelled as explicit blocks: the naive `À-ỹ` range also swallows Greek,
+ *  Cyrillic, Thai and Hangul Jamo, which would double-count them as Latin. */
+const LATIN_LETTER = /[A-Za-zÀ-ɏḀ-ỿ]/g;
+
+/** Vietnamese is the one Latin-script language here with unmistakable letters. */
+const VI_CHARS = /[ăâđêôơưáàảãạắằẳẵặấầẩẫậéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ]/i;
+/** Undiacriticized Vietnamese and English are separated by function words. */
+const VI_WORDS = /\b(la|va|cua|khong|duoc|toi|nguoi|nhung|cho|voi|nay|thi|nhu|se|da|co|minh|ban|rat|cung|mot)\b/;
+const EN_WORDS = /\b(the|and|is|are|was|to|of|that|you|it|in|for|we|this|with|have|but|on|be)\b/;
+
+/**
+ * Best-effort language of a line, from the text alone.
+ *
+ * This exists because the engine's own tag is not always there — Soniox only
+ * fills `language` on some frames, and it never survived the session round-trip
+ * at all before the `lang` field was added to the Rust segment struct. Without a
+ * language, the two rules that make the rewrite fast and correct both go dead:
+ * "already in the target language → don't send it" never fires, and every prompt
+ * falls back to "specializing in Vietnamese" instead of "Korean → Vietnamese".
+ *
+ * Dominance, not first-match: one Korean product name inside a Vietnamese
+ * sentence must not flip the whole line to Korean. Returns '' when genuinely
+ * unsure — callers treat that as "translate it", so a miss can never silently
+ * drop work.
+ */
+export function detectLang(text) {
+    if (typeof text !== 'string') return '';
+    const s = text.trim();
+    if (!s) return '';
+
+    let best = '';
+    let bestCount = 0;
+    let scripted = 0;
+    for (const [code, re] of SCRIPT_RANGES) {
+        const n = (s.match(re) || []).length;
+        scripted += n;
+        if (n > bestCount) {
+            bestCount = n;
+            best = code;
+        }
+    }
+    const latin = (s.match(LATIN_LETTER) || []).length;
+    const letters = scripted + latin;
+    if (letters === 0) return '';                       // digits/punctuation only
+    if (bestCount / letters >= 0.3) return best;
+    if (latin / letters < 0.6) return '';               // mixed, nothing dominant
+
+    if (VI_CHARS.test(s)) return 'vi';
+    const lower = s.toLowerCase();
+    if (VI_WORDS.test(lower)) return 'vi';
+    if (EN_WORDS.test(lower)) return 'en';
+    return '';
+}
+
+/** The engine's own tag when it gave one, else the local guess. */
+export function resolveLang(engineTag, text) {
+    return normalizeLang(engineTag) || detectLang(text);
+}
+
 /**
  * Where one line should go, given its detected language.
  * - one_way: everything targets `targetLanguage`; a line already in it is skipped.
@@ -64,6 +139,192 @@ export function routeLine(lang, cfg) {
     // translated. Only an explicit language tag can trigger this — an untagged
     // line is always translated, so a missing tag can never silently drop work.
     return { from, to, skip: !!from && from === to };
+}
+
+// ─── Sentence assembly ───────────────────────────────────────────────────────
+
+/**
+ * Soniox finalizes tokens as it hears them, so one "segment" is whatever became
+ * final in a single WebSocket frame — a clause fragment, not a sentence. Real
+ * sessions come out at a median of 13–22 characters per segment:
+ *
+ *     "근데 패치 경우에는"  "그 5분 전에 정리원 통해서"  "저한테 그 내부 이슈로"
+ *
+ * Handing those to a translator one at a time is the whole "sai ngữ cảnh"
+ * problem — no model can translate "저한테 그 내부 이슈로" correctly, because in
+ * isolation it does not mean anything. It is also the "chậm" problem: an hour of
+ * speech becomes ~800 fragments and hundreds of round-trips.
+ *
+ * VideoCaptioner never translates raw ASR output either — `core/split/split.py`
+ * reassembles it into whole sentences first, and only then batches. These
+ * helpers are that step, for a stream instead of a finished file.
+ */
+
+/** Terminal punctuation, allowing a closing quote/bracket after it. */
+const SENTENCE_END = /[.!?。．！？…‥]["'”’»)\]]*$/;
+
+/** Soft cap so an unpunctuated monologue still gets cut somewhere sensible. */
+export const SENTENCE_MAX_CHARS = 220;
+
+export function endsSentence(text) {
+    return SENTENCE_END.test(String(text || '').trimEnd());
+}
+
+/** Fragments carry Soniox's own leading spaces, so raw concatenation restores
+ *  the original spacing exactly — CJK stays tight, Korean/Latin keep their gaps. */
+function joinParts(parts) {
+    return parts.map(p => p.text).join('').trim();
+}
+
+/**
+ * One assembled sentence: the text to translate plus every segment id it came
+ * from, so the result can be attached back to all of them.
+ */
+function makeUnit(parts) {
+    const text = joinParts(parts);
+    return {
+        ids: parts.map(p => p.id),
+        text,
+        speaker: parts[0].speaker ?? null,
+        lang: resolveLang(parts.find(p => p.lang)?.lang, text),
+    };
+}
+
+/**
+ * Group already-collected fragments into sentences (offline path — the whole
+ * transcript is known, so no timers are involved).
+ */
+export function groupSentences(parts, maxChars = SENTENCE_MAX_CHARS) {
+    const units = [];
+    let cur = [];
+    let len = 0;
+    for (const part of parts) {
+        const text = String(part.text || '');
+        if (!text.trim()) continue;
+        // A change of speaker starts a new sentence: two people's half-lines are
+        // not one utterance, however the punctuation happens to fall.
+        if (cur.length > 0 && part.speaker != null && cur[0].speaker != null && part.speaker !== cur[0].speaker) {
+            units.push(makeUnit(cur));
+            cur = [];
+            len = 0;
+        }
+        cur.push(part);
+        len += text.length;
+        if (endsSentence(text) || len >= maxChars) {
+            units.push(makeUnit(cur));
+            cur = [];
+            len = 0;
+        }
+    }
+    if (cur.length > 0) units.push(makeUnit(cur));
+    return units;
+}
+
+/**
+ * Streaming version: fragments arrive one at a time and a sentence closes on
+ * terminal punctuation, a speaker change, the length cap, or a pause.
+ *
+ * The pause timer is what keeps an unpunctuated trailing fragment from sitting
+ * in the buffer forever. It costs up to `gapMs` of extra latency on lines that
+ * do not end cleanly — paid back many times over by translating a whole sentence
+ * in one request instead of four fragments in four.
+ */
+export class SentenceAggregator {
+    constructor({ maxChars = SENTENCE_MAX_CHARS, gapMs = 900, onFlush = null } = {}) {
+        this.maxChars = maxChars;
+        this.gapMs = gapMs;
+        this.onFlush = onFlush;
+        this._parts = [];
+        this._len = 0;
+        this._timer = null;
+    }
+
+    get pending() {
+        return this._parts.length;
+    }
+
+    /** `part` = { id, text, speaker, lang } — one finalized Soniox fragment. */
+    push(part) {
+        const text = String(part?.text || '');
+        if (!text.trim()) return;
+
+        const head = this._parts[0];
+        if (head && part.speaker != null && head.speaker != null && part.speaker !== head.speaker) {
+            this._emit();
+        }
+
+        this._parts.push({ ...part, text });
+        this._len += text.length;
+
+        if (endsSentence(text) || this._len >= this.maxChars) {
+            this._emit();
+            return;
+        }
+        this._arm();
+    }
+
+    /** Close whatever is buffered right now (end of utterance, stop, teardown). */
+    flush() {
+        this._emit();
+    }
+
+    /** Drop everything without emitting — the buffered text is being abandoned. */
+    reset() {
+        this._disarm();
+        this._parts = [];
+        this._len = 0;
+    }
+
+    _arm() {
+        this._disarm();
+        this._timer = setTimeout(() => {
+            this._timer = null;
+            this._emit();
+        }, this.gapMs);
+    }
+
+    _disarm() {
+        if (this._timer) {
+            clearTimeout(this._timer);
+            this._timer = null;
+        }
+    }
+
+    _emit() {
+        this._disarm();
+        if (this._parts.length === 0) return;
+        const parts = this._parts;
+        this._parts = [];
+        this._len = 0;
+        this.onFlush?.(makeUnit(parts));
+    }
+}
+
+/**
+ * Pack sentences into requests by character budget, not by a fixed count.
+ *
+ * Conversation is mostly short turns — "네.", "오케이.", "vâng ạ" — and sending
+ * five of those per request wastes a whole round-trip on ~30 characters. A
+ * budget lets a burst of backchannels ride along in one call while a batch of
+ * long sentences still stops at `maxUnits`. Callers group by direction first,
+ * so every batch keeps one unambiguous "X → Y".
+ */
+export function packBatches(units, { maxUnits = 10, maxChars = 900, textOf = u => u.text } = {}) {
+    const batches = [];
+    let cur = [];
+    let len = 0;
+    for (const u of units) {
+        const n = (textOf(u) || '').length;
+        if (cur.length > 0 && (cur.length >= maxUnits || len + n > maxChars)) {
+            batches.push(cur);
+            cur = [];
+            len = 0;
+        }
+        cur.push(u);
+        len += n;
+    }
+    if (cur.length > 0) batches.push(cur);
+    return batches;
 }
 
 // ─── Prompts (VideoCaptioner translate/standard.md + translate/reflect.md) ────
@@ -93,15 +354,21 @@ export function buildSystemPrompt({ from, to, reflection, brief, terms, generalC
         '- Strictly maintain one-to-one correspondence with the input entries — never merge, split, drop or add entries.',
         `- If an entry is ALREADY written in ${toName}, return it unchanged. Never paraphrase or "improve" it.`,
         '- If an entry is unintelligible noise, return it unchanged.',
+        // The entries in one request are consecutive turns of the same
+        // conversation, not independent sentences. VideoCaptioner's reflect
+        // prompt calls this out explicitly and it is the difference between a
+        // batch that reads as dialogue and one that reads as a word list.
+        '- The entries are CONSECUTIVE lines of one conversation: resolve pronouns and elisions from the ' +
+            'surrounding lines, and make sure they read as a continuous exchange when read in order.',
+        '- These are speech transcripts: keep names, numbers, units and dates exact, and keep the speaker\'s ' +
+            'register — do not tidy casual speech into formal prose.',
     ];
     if (speech) {
         guidelines.push(
-            '- These are live speech transcripts: keep names, numbers, units and dates exact.',
             '- An entry may end mid-sentence; translate what is there and do not add ellipsis — the next entry continues it.'
         );
     } else {
         guidelines.push(
-            '- These are speech transcripts: keep names, numbers, units and dates exact.',
             '- If the last entry is incomplete, do not add ellipsis (the next subtitle continues it).'
         );
     }
@@ -158,6 +425,29 @@ export function buildSystemPrompt({ from, to, reflection, brief, terms, generalC
             '{ "13": { "native_translation": "..." } }\n' +
             'Every key MUST contain "native_translation".\n' +
             '</output_format>'
+        );
+        // VideoCaptioner's reflect.md ships a worked example, and it earns its
+        // tokens twice over: it pins the mixed-shape JSON (some keys with three
+        // fields, some with one) that the format alone tends to get wrong, and it
+        // shows what a reflection is actually FOR — carrying a thought across
+        // consecutive lines rather than polishing each one in isolation.
+        lines.push(
+            '<example>\n' +
+            'Input:\n' +
+            '{ "4": "인생은 마라톤이에요", "5": "얼마나 빨리 뛰는지가 중요한 게 아니라", "6": "네" }\n' +
+            'Output:\n' +
+            '{\n' +
+            '  "4": {\n' +
+            '    "initial_translation": "Cuộc đời giống như một cuộc chạy marathon.",\n' +
+            '    "reflection": "Accurate but closes the thought with a full stop, when line 5 continues it. ' +
+            'A dash keeps the two lines reading as one sentence, and the direct metaphor is stronger than the simile.",\n' +
+            '    "native_translation": "Cuộc đời là một cuộc chạy marathon —"\n' +
+            '  },\n' +
+            '  "5": { "native_translation": "không phải chạy nhanh đến đâu mới là quan trọng," },\n' +
+            '  "6": { "native_translation": "Vâng." }\n' +
+            '}\n' +
+            'Note keys 5 and 6: already natural, so only "native_translation" — no reflection budget spent.\n' +
+            '</example>'
         );
     } else {
         lines.push(

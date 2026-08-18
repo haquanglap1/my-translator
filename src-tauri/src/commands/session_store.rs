@@ -20,10 +20,23 @@ pub struct Segment {
     pub ts: String, // "HH:MM:SS"
     pub src: String,
     pub tgt: String,
+    /// Engine-detected (or locally detected) language of `src`. Needed so an
+    /// offline re-translation can leave lines that are already in the target
+    /// language alone. Declared here because `save_session` deserializes into
+    /// this struct and re-serializes it — a field missing here never reaches
+    /// disk, however faithfully the frontend fills it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
     /// LLM re-translation (Rewrite feature). Optional + skipped when absent so
     /// pre-rewrite session files round-trip unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rw: Option<String>,
+    /// True when this segment is the continuation of a rewritten sentence whose
+    /// text lives on an earlier segment. Soniox splits one sentence across
+    /// several segments, but the LLM translates the sentence as a whole, so only
+    /// the first segment of the span carries `rw`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rwc: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -300,6 +313,13 @@ fn export_text<'a>(seg: &'a Segment, variant: Option<&str>) -> &'a str {
     &seg.tgt
 }
 
+/// A rewrite export drops the continuation segments of a merged sentence: their
+/// words are already inside the sentence written on the span's first segment, so
+/// falling back to their Soniox translation would say the same thing twice.
+fn is_rewrite_continuation(seg: &Segment, variant: Option<&str>) -> bool {
+    variant == Some("rewrite") && seg.rwc == Some(true) && seg.rw.is_none()
+}
+
 #[tauri::command]
 pub fn export_session_srt(
     app: AppHandle,
@@ -313,9 +333,17 @@ pub fn export_session_srt(
     let data: SessionData =
         serde_json::from_str(&json_str).map_err(|e| format!("Parse failed: {}", e))?;
 
+    let variant = variant.as_deref();
     let mut out = String::new();
     let mut idx: u32 = 1;
-    let mut flat: Vec<&Segment> = data.chunks.iter().flat_map(|c| c.segments.iter()).collect();
+    // Filter before computing end times, so a merged sentence's cue spans the
+    // continuation segments it absorbed instead of ending at the next fragment.
+    let mut flat: Vec<&Segment> = data
+        .chunks
+        .iter()
+        .flat_map(|c| c.segments.iter())
+        .filter(|s| !is_rewrite_continuation(s, variant))
+        .collect();
     flat.sort_by(|a, b| a.ts.cmp(&b.ts));
     for (i, seg) in flat.iter().enumerate() {
         let start = seg.ts.clone();
@@ -330,7 +358,7 @@ pub fn export_session_srt(
             idx,
             start,
             end,
-            export_text(seg, variant.as_deref())
+            export_text(seg, variant)
         ));
         idx += 1;
     }
@@ -349,11 +377,13 @@ pub fn export_session_txt(
     let json_str = fs::read_to_string(&json_path).map_err(|e| format!("Read failed: {}", e))?;
     let data: SessionData =
         serde_json::from_str(&json_str).map_err(|e| format!("Parse failed: {}", e))?;
+    let variant = variant.as_deref();
     let lines: Vec<String> = data
         .chunks
         .iter()
         .flat_map(|c| c.segments.iter())
-        .map(|s| export_text(s, variant.as_deref()).to_string())
+        .filter(|s| !is_rewrite_continuation(s, variant))
+        .map(|s| export_text(s, variant).to_string())
         .collect();
     Ok(lines.join("\n"))
 }

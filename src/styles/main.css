@@ -782,6 +782,22 @@ body {
   opacity: 0.7;
 }
 
+/* Spoken before Rewrite was switched on: intentionally never sent to the AI,
+   so the cell stays empty rather than showing a spinner that will never end. */
+.rw-cell.rw-out {
+  color: transparent;
+}
+
+/* Watermark drawn where the rewriter took over the transcript. */
+.rw-mark {
+  grid-column: 1 / -1;
+  margin: 10px 0 8px;
+  padding-top: 8px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.18);
+  font-size: 0.78em;
+  color: rgba(255, 255, 255, 0.4);
+}
+
 /* Speaker + language header spans both columns, as in the single/dual views. */
 .rw-meta {
   margin-top: 12px;
